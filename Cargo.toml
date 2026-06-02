@@ -1,0 +1,19 @@
+[package]
+name = "rtx5-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "Rust SDK for broker CRM integrations with RTX5 Manager APIs"
+license = "Proprietary"
+repository = "https://github.com/rtx5-orrnn/rtx5-sdk"
+readme = "README.md"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
