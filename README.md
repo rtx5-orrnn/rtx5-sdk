@@ -2,7 +2,7 @@
 
 Rust SDK for broker CRM integrations with RTX5.
 
-This is not a MetaTrader integration. RTX5 is the trading backend. The SDK follows the familiar broker-manager connection model: the CRM backend stores manager credentials, establishes a broker-scoped manager session, then calls account, group, symbol, market-data, trading, finance, and reporting APIs.
+RTX5 is the trading backend. The SDK follows the familiar broker-manager connection model: the CRM backend stores manager credentials, establishes a broker-scoped manager session, then calls account, group, symbol, market-data, trading, finance, and reporting APIs.
 
 ## Install
 
@@ -60,6 +60,13 @@ async fn main() -> rtx5_sdk::Result<()> {
 | `trading` | Send, close, modify orders; read positions/orders |
 | `reports` | Deal history and daily reports |
 | `raw` | Low-level fallback for endpoints not yet wrapped |
+
+## Integration Docs
+
+- [Broker CRM integration guide](docs/CRM_INTEGRATION.md)
+- [Full implementation plan](docs/RTX5_BROKER_CRM_INTEGRATION_PLAN.md)
+- [Security guide](docs/SECURITY.md)
+- [API coverage](docs/API_COVERAGE.md)
 
 ## Runtime Flow
 
