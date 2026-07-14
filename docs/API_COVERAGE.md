@@ -4,16 +4,17 @@ SDK v1 wraps the stable CRM-critical RTX5 manager operations.
 
 | SDK method | RTX5 endpoint |
 |---|---|
-| `client.connect()` | `GET /Connect` |
-| `auth().login_v2(...)` | `POST /api/v2/auth/login` |
+| `client.connect()` / `auth().login_v2(...)` | `POST /api/v2/auth/login` (secure default) |
+| `auth().connect_manager_legacy(...)` *(deprecated)* | `GET /Connect` |
 | `accounts().create_trading_account(...)` | `GET /AccountCreate` |
 | `accounts().create_and_deposit(...)` | `GET /AccountCreateAndDeposit` |
 | `accounts().list()` | `GET /Accounts` |
 | `accounts().details(login)` | `GET /AccountDetails` |
 | `groups().list()` | `GET /GroupList` |
 | `groups().get(group)` | `GET /GroupGet` |
-| `groups().create_raw(body)` | `POST /GroupCreate` |
-| `groups().update_raw(body)` | `POST /GroupUpdate` |
+| `groups().create(GroupConfig)` | `POST /GroupCreate` (validated) |
+| `groups().update(GroupConfig)` | `POST /GroupUpdate` (validated) |
+| `groups().create_raw(body)` / `update_raw(body)` *(deprecated)* | `POST /GroupCreate` / `/GroupUpdate` |
 | `groups().delete(group)` | `GET /GroupDelete` |
 | `symbols().list_for_group(group)` | `GET /SymbolList` |
 | `symbols().all_names()` | `GET /SymbolsList` |

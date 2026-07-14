@@ -49,7 +49,7 @@ Required fields:
 |---|---|
 | RTX5 base URL | `https://broker-api.example.com` |
 | Broker ID | `gta_broker` |
-| Server | `103.91.186.142:443` |
+| Server | `broker.example.com:443` |
 | Manager login | `9001` |
 | Manager password | Stored encrypted |
 | Default group | `demo/STD` |
@@ -113,7 +113,7 @@ RTX5_BASE_URL=https://broker-api.example.com
 RTX5_BROKER_ID=gta_broker
 RTX5_MANAGER_LOGIN=9001
 RTX5_MANAGER_PASSWORD=********
-RTX5_SERVER=103.91.186.142:443
+RTX5_SERVER=broker.example.com:443
 RTX5_DEFAULT_GROUP=demo/STD
 RTX5_DEFAULT_CURRENCY=USD
 RTX5_DEFAULT_LEVERAGE=100

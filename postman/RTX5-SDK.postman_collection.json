@@ -4,41 +4,45 @@
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
-    {"key": "base_url", "value": "http://103.91.186.142"},
+    {"key": "base_url", "value": "https://broker.example.com"},
     {"key": "broker_id", "value": "gta_broker"},
     {"key": "manager_login", "value": "9001"},
     {"key": "manager_password", "value": "change-me"},
-    {"key": "server", "value": "103.91.186.142:443"},
+    {"key": "server", "value": "broker.example.com:443"},
     {"key": "token", "value": ""},
     {"key": "group", "value": "demo/STD"},
+    {"key": "master_pass", "value": "<generate-strong-password>"},
     {"key": "login", "value": ""}
   ],
   "item": [
     {
-      "name": "Connect Manager",
+      "name": "Connect Manager (secure, body-based)",
       "event": [
         {
           "listen": "test",
           "script": {
             "type": "text/javascript",
             "exec": [
-              "pm.collectionVariables.set('token', pm.response.text().replace(/^\\\"|\\\"$/g, ''));"
+              "var data = pm.response.json();",
+              "var t = data.access_token || data.token || data.session_token || data.id;",
+              "if (t) { pm.collectionVariables.set('token', String(t).split('|')[0]); }"
             ]
           }
         }
       ],
       "request": {
-        "method": "GET",
+        "method": "POST",
+        "header": [
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"user\": \"{{manager_login}}\",\n  \"password\": \"{{manager_password}}\",\n  \"server\": \"{{server}}\",\n  \"broker_id\": \"{{broker_id}}\"\n}"
+        },
         "url": {
-          "raw": "{{base_url}}/Connect?user={{manager_login}}&password={{manager_password}}&server={{server}}&broker_id={{broker_id}}",
+          "raw": "{{base_url}}/api/v2/auth/login",
           "host": ["{{base_url}}"],
-          "path": ["Connect"],
-          "query": [
-            {"key": "user", "value": "{{manager_login}}"},
-            {"key": "password", "value": "{{manager_password}}"},
-            {"key": "server", "value": "{{server}}"},
-            {"key": "broker_id", "value": "{{broker_id}}"}
-          ]
+          "path": ["api", "v2", "auth", "login"]
         }
       }
     },
@@ -46,35 +50,43 @@
       "name": "List Groups",
       "request": {
         "method": "GET",
-        "url": "{{base_url}}/GroupList?id={{token}}"
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/GroupList"
       }
     },
     {
       "name": "List Symbols By Group",
       "request": {
         "method": "GET",
-        "url": "{{base_url}}/SymbolList?id={{token}}&group={{group}}"
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/SymbolList?group={{group}}"
       }
     },
     {
       "name": "Create Account",
       "request": {
         "method": "GET",
-        "url": "{{base_url}}/AccountCreate?id={{token}}&master_pass=TraderPass123&Group={{group}}&Leverage=100&FirstName=SDK&LastName=Client&Email=sdk-client@example.com&Currency=USD"
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{$guid}}"}
+        ],
+        "url": "{{base_url}}/AccountCreate?master_pass={{master_pass}}&Group={{group}}&Leverage=100&FirstName=SDK&LastName=Client&Email=sdk-client@example.com&Currency=USD"
       }
     },
     {
       "name": "Last Tick",
       "request": {
         "method": "GET",
-        "url": "{{base_url}}/TickLast?id={{token}}&symbols[]=EURUSD&symbols[]=XAUUSD"
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/TickLast?symbols[]=EURUSD&symbols[]=XAUUSD"
       }
     },
     {
       "name": "Deal History",
       "request": {
         "method": "GET",
-        "url": "{{base_url}}/DealHistory?id={{token}}&login={{login}}&from=2026-06-01T00:00:00Z&to=2026-06-02T00:00:00Z"
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/DealHistory?login={{login}}&from=2026-06-01T00:00:00Z&to=2026-06-02T00:00:00Z"
       }
     }
   ]

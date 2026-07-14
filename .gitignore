@@ -1,1 +1,10 @@
 /target
+
+# Local secrets / env (deployment-kit+sdk-F08): never commit real manager
+# credentials. The tracked `.env.example` (placeholders only) is exempted below.
+.env
+.env.local
+*.local
+
+# Keep the placeholder example template tracked.
+!.env.example

@@ -23,7 +23,7 @@ Store these values on the CRM backend:
 | `RTX5_BROKER_ID` | `gta_broker` | Broker tenant ID |
 | `RTX5_MANAGER_LOGIN` | `9001` | Manager login issued for CRM integration |
 | `RTX5_MANAGER_PASSWORD` | secret | Store encrypted |
-| `RTX5_SERVER` | `103.91.186.142:443` | Broker server address registered in RTX5 |
+| `RTX5_SERVER` | `broker.example.com:443` | Broker server address registered in RTX5 |
 | `RTX5_DEFAULT_GROUP` | `demo/STD` | Default group for account requests |
 
 ## Recommended CRM Flow
@@ -62,8 +62,18 @@ pub async fn approve_account_request(client: &Rtx5Client, email: String) -> rtx5
     Ok(login)
 }
 
+/// Generate a strong, unique trader password with a CSPRNG.
+///
+/// Do NOT return a hardcoded literal — every account must get its own
+/// unpredictable password. Example using the `rand` crate:
 fn generate_trader_password() -> String {
-    "ReplaceWithYourPasswordGenerator123".to_string()
+    use rand::Rng;
+    const CHARSET: &[u8] =
+        b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*";
+    let mut rng = rand::thread_rng();
+    (0..20)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .collect()
 }
 ```
 

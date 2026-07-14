@@ -15,7 +15,9 @@ async fn main() -> rtx5_sdk::Result<()> {
     let account = client
         .accounts()
         .create_trading_account(CreateAccountRequest {
-            master_password: env_or("RTX5_TRADER_PASSWORD", "TraderPass123"),
+            // No hardcoded default: the trader master password must be supplied by
+            // the operator (ideally from a real password generator/secret store).
+            master_password: env("RTX5_TRADER_PASSWORD"),
             group: env("RTX5_DEFAULT_GROUP"),
             first_name: Some("SDK".to_string()),
             last_name: Some("Client".to_string()),

@@ -106,7 +106,7 @@ impl Rtx5Client {
 }
 
 impl AuthApi {
-    pub async fn connect_manager(&self, req: ManagerLoginRequest) -> Result<Session> {
+    fn validate_login(req: &ManagerLoginRequest) -> Result<()> {
         if req.user.is_empty() {
             return Err(Rtx5Error::InvalidInput("manager user is required".into()));
         }
@@ -118,33 +118,13 @@ impl AuthApi {
         if req.server.is_empty() {
             return Err(Rtx5Error::InvalidInput("server is required".into()));
         }
-
-        let mut query = vec![
-            ("user", req.user),
-            ("password", req.password),
-            ("server", req.server),
-        ];
-        if let Some(broker_id) = req.broker_id {
-            query.push(("broker_id", broker_id));
-        }
-
-        let raw = self
-            .client
-            .request(Method::GET, "/Connect", query, None, None)
-            .await?;
-        let token = Rtx5Client::token_from_value(&raw)
-            .ok_or_else(|| Rtx5Error::MissingToken(raw.to_string()))?;
-        let broker_id = Rtx5Client::broker_id_from_value(&raw);
-        let session = Session {
-            token,
-            broker_id,
-            raw,
-        };
-        self.client.save_session(session.clone()).await;
-        Ok(session)
+        Ok(())
     }
 
+    /// Secure default login: posts the credentials in the request body so the
+    /// manager password never appears in a URL/query string.
     pub async fn login_v2(&self, req: ManagerLoginRequest) -> Result<Session> {
+        Self::validate_login(&req)?;
         let body = json!({
             "user": req.user,
             "password": req.password,
@@ -159,10 +139,45 @@ impl AuthApi {
                 Vec::new(),
                 Some(body),
                 None,
+                Default::default(),
             )
             .await?;
-        let token = Rtx5Client::token_from_value(&raw)
-            .ok_or_else(|| Rtx5Error::MissingToken(raw.to_string()))?;
+        self.finish_login(raw).await
+    }
+
+    /// Legacy `GET /Connect` login. **Deprecated:** the manager password is sent
+    /// in the query string. Retained only for backends that have not migrated to
+    /// [`login_v2`]; prefer [`Rtx5Client::connect`].
+    #[deprecated(note = "sends the manager password in the URL; use login_v2/connect instead")]
+    pub async fn connect_manager_legacy(&self, req: ManagerLoginRequest) -> Result<Session> {
+        Self::validate_login(&req)?;
+        let mut query = vec![
+            ("user", req.user),
+            ("password", req.password),
+            ("server", req.server),
+        ];
+        if let Some(broker_id) = req.broker_id {
+            query.push(("broker_id", broker_id));
+        }
+
+        let raw = self
+            .client
+            .request(
+                Method::GET,
+                "/Connect",
+                query,
+                None,
+                None,
+                Default::default(),
+            )
+            .await?;
+        self.finish_login(raw).await
+    }
+
+    async fn finish_login(&self, raw: Value) -> Result<Session> {
+        // Never stringify the raw login body into an error — it may carry the
+        // session token (SECURITY.md: do not log tokens).
+        let token = Rtx5Client::token_from_value(&raw).ok_or(Rtx5Error::MissingToken)?;
         let broker_id = Rtx5Client::broker_id_from_value(&raw);
         let session = Session {
             token,
@@ -176,16 +191,49 @@ impl AuthApi {
 
 impl AccountsApi {
     pub async fn create_trading_account(&self, req: CreateAccountRequest) -> Result<Value> {
+        self.create_trading_account_with_idempotency_key(req, None)
+            .await
+    }
+
+    /// Same as [`create_trading_account`](Self::create_trading_account) but lets the
+    /// caller supply a stable `Idempotency-Key`.
+    ///
+    /// `AccountCreate` is non-idempotent server-side: a caller-level retry (e.g. a
+    /// CRM that re-invokes after a timeout) would otherwise create a second account
+    /// because the auto-generated key differs on every call. Thread one stable key
+    /// across your own retries of the *same logical* account creation so the backend
+    /// can de-duplicate. `None` falls back to a fresh auto-generated key (no
+    /// cross-call dedup).
+    pub async fn create_trading_account_with_idempotency_key(
+        &self,
+        req: CreateAccountRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let query = account_query(req)?;
         self.client
-            .get_with_session("/AccountCreate", account_query(req))
+            .get_with_session_idempotent("/AccountCreate", query, idempotency_key)
             .await
     }
 
     pub async fn create_and_deposit(&self, req: CreateAccountAndDepositRequest) -> Result<Value> {
-        let mut query = account_query(req.account);
-        query.push(("amount", req.amount.to_string()));
+        self.create_and_deposit_with_idempotency_key(req, None)
+            .await
+    }
+
+    /// Same as [`create_and_deposit`](Self::create_and_deposit) but lets the caller
+    /// supply a stable `Idempotency-Key` so a retried call does not create a second
+    /// account / double-credit the opening deposit. See
+    /// [`create_trading_account_with_idempotency_key`](Self::create_trading_account_with_idempotency_key).
+    pub async fn create_and_deposit_with_idempotency_key(
+        &self,
+        req: CreateAccountAndDepositRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let amount = require_positive_amount("amount", req.amount)?;
+        let mut query = account_query(req.account)?;
+        query.push(("amount", format_amount(amount)));
         self.client
-            .get_with_session("/AccountCreateAndDeposit", query)
+            .get_with_session_idempotent("/AccountCreateAndDeposit", query, idempotency_key)
             .await
     }
 
@@ -211,12 +259,41 @@ impl GroupsApi {
             .await
     }
 
+    /// Create a trading group from a validated [`GroupConfig`].
+    ///
+    /// Leverage/spread/contract-size/levels are range-checked before the request
+    /// is sent (see [`GroupConfig::validate`]).
+    pub async fn create(&self, config: GroupConfig) -> Result<Value> {
+        let body = group_body(&config)?;
+        self.client
+            .post_json_with_session("/GroupCreate", Vec::new(), body)
+            .await
+    }
+
+    /// Update a trading group from a validated [`GroupConfig`].
+    pub async fn update(&self, config: GroupConfig) -> Result<Value> {
+        let body = group_body(&config)?;
+        self.client
+            .post_json_with_session("/GroupUpdate", Vec::new(), body)
+            .await
+    }
+
+    /// Escape hatch: forward an arbitrary JSON body to `/GroupCreate`.
+    ///
+    /// **Deprecated:** bypasses all leverage/spread/contract bounds. Prefer
+    /// [`create`](Self::create) with a typed [`GroupConfig`].
+    #[deprecated(note = "unvalidated; use GroupsApi::create with a GroupConfig")]
     pub async fn create_raw(&self, group: Value) -> Result<Value> {
         self.client
             .post_json_with_session("/GroupCreate", Vec::new(), group)
             .await
     }
 
+    /// Escape hatch: forward an arbitrary JSON body to `/GroupUpdate`.
+    ///
+    /// **Deprecated:** bypasses all leverage/spread/contract bounds. Prefer
+    /// [`update`](Self::update) with a typed [`GroupConfig`].
+    #[deprecated(note = "unvalidated; use GroupsApi::update with a GroupConfig")]
     pub async fn update_raw(&self, group: Value) -> Result<Value> {
         self.client
             .post_json_with_session("/GroupUpdate", Vec::new(), group)
@@ -300,36 +377,88 @@ impl MarketDataApi {
 
 impl TradingApi {
     pub async fn send_order(&self, req: OrderSendRequest) -> Result<Value> {
+        self.send_order_with_idempotency_key(req, None).await
+    }
+
+    /// Same as [`send_order`](Self::send_order) but lets the caller supply a stable
+    /// `Idempotency-Key`. A caller-level retry of the *same* order send (e.g. after a
+    /// timeout) reusing one key lets the backend reject the duplicate instead of
+    /// opening a second position. `None` auto-generates a fresh key (no cross-call
+    /// dedup).
+    pub async fn send_order_with_idempotency_key(
+        &self,
+        req: OrderSendRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let lots = require_positive_lots("lots", req.lots)?;
+        let price = require_opt_finite("price", req.price)?;
+        let stop_loss = require_opt_finite("stoploss", req.stop_loss)?;
+        let take_profit = require_opt_finite("takeprofit", req.take_profit)?;
         let mut query = vec![
             ("login", req.login.to_string()),
             ("symbol", req.symbol),
             ("operation", req.operation),
-            ("lots", req.lots.to_string()),
+            ("lots", format_amount(lots)),
         ];
-        push_opt_f64(&mut query, "price", req.price);
-        push_opt_f64(&mut query, "stoploss", req.stop_loss);
-        push_opt_f64(&mut query, "takeprofit", req.take_profit);
-        self.client.get_with_session("/OrderSend", query).await
+        push_opt_f64(&mut query, "price", price);
+        push_opt_f64(&mut query, "stoploss", stop_loss);
+        push_opt_f64(&mut query, "takeprofit", take_profit);
+        // State-changing order entry: idempotency-key prevents a retried send
+        // from opening a duplicate position.
+        self.client
+            .get_with_session_idempotent("/OrderSend", query, idempotency_key)
+            .await
     }
 
     pub async fn close_order(&self, req: OrderCloseRequest) -> Result<Value> {
+        self.close_order_with_idempotency_key(req, None).await
+    }
+
+    /// Same as [`close_order`](Self::close_order) but lets the caller supply a stable
+    /// `Idempotency-Key` so a retried close is de-duplicated server-side.
+    pub async fn close_order_with_idempotency_key(
+        &self,
+        req: OrderCloseRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let lots = req
+            .lots
+            .map(|l| require_positive_lots("lots", l))
+            .transpose()?;
         let mut query = vec![
             ("login", req.login.to_string()),
             ("ticket", req.ticket.to_string()),
         ];
-        push_opt_f64(&mut query, "lots", req.lots);
-        self.client.get_with_session("/OrderClose", query).await
+        push_opt_f64(&mut query, "lots", lots);
+        self.client
+            .get_with_session_idempotent("/OrderClose", query, idempotency_key)
+            .await
     }
 
     pub async fn modify_order(&self, req: OrderModifyRequest) -> Result<Value> {
+        self.modify_order_with_idempotency_key(req, None).await
+    }
+
+    /// Same as [`modify_order`](Self::modify_order) but lets the caller supply a
+    /// stable `Idempotency-Key` so a retried modify is de-duplicated server-side.
+    pub async fn modify_order_with_idempotency_key(
+        &self,
+        req: OrderModifyRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let price = require_opt_finite("price", req.price)?;
+        let stop_loss = require_opt_finite("stoploss", req.stop_loss)?;
+        let take_profit = require_opt_finite("takeprofit", req.take_profit)?;
         let mut query = vec![
             ("login", req.login.to_string()),
             ("ticket", req.ticket.to_string()),
         ];
-        push_opt_f64(&mut query, "price", req.price);
-        push_opt_f64(&mut query, "stoploss", req.stop_loss);
-        push_opt_f64(&mut query, "takeprofit", req.take_profit);
-        self.client.get_with_session("/OrderModify", query).await
+        push_opt_f64(&mut query, "price", price);
+        push_opt_f64(&mut query, "stoploss", stop_loss);
+        push_opt_f64(&mut query, "takeprofit", take_profit);
+        self.client
+            .get_with_session_idempotent("/OrderModify", query, idempotency_key)
+            .await
     }
 
     pub async fn positions(&self, login: i64) -> Result<Value> {
@@ -347,20 +476,59 @@ impl TradingApi {
 
 impl FinanceApi {
     pub async fn deposit(&self, login: i64, amount: f64, comment: Option<String>) -> Result<Value> {
-        let mut query = vec![("login", login.to_string()), ("amount", amount.to_string())];
+        self.deposit_with_idempotency_key(login, amount, comment, None)
+            .await
+    }
+
+    /// Same as [`deposit`](Self::deposit) but lets the caller supply a stable
+    /// `Idempotency-Key`.
+    ///
+    /// A network blip plus a naive caller-level retry of `deposit(...)` would
+    /// otherwise double-credit the account, because each call auto-generates a new
+    /// key the backend treats as a distinct request. Thread one stable key across
+    /// your own retries of the *same logical* deposit so the backend can de-duplicate.
+    /// `None` falls back to a fresh auto-generated key (no cross-call dedup).
+    pub async fn deposit_with_idempotency_key(
+        &self,
+        login: i64,
+        amount: f64,
+        comment: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let amount = require_positive_amount("amount", amount)?;
+        let mut query = vec![
+            ("login", login.to_string()),
+            ("amount", format_amount(amount)),
+        ];
         push_opt_string(&mut query, "comment", comment);
-        self.client.get_with_session("/Deposit", query).await
+        // State-changing money movement: attach an Idempotency-Key so a retry
+        // does not double-credit the account.
+        self.client
+            .get_with_session_idempotent("/Deposit", query, idempotency_key)
+            .await
     }
 
     pub async fn adjust_balance(&self, req: BalanceAdjustmentRequest) -> Result<Value> {
+        self.adjust_balance_with_idempotency_key(req, None).await
+    }
+
+    /// Same as [`adjust_balance`](Self::adjust_balance) but lets the caller supply a
+    /// stable `Idempotency-Key` so a retried adjustment is not double-applied. See
+    /// [`deposit_with_idempotency_key`](Self::deposit_with_idempotency_key).
+    pub async fn adjust_balance_with_idempotency_key(
+        &self,
+        req: BalanceAdjustmentRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let amount = require_positive_amount("amount", req.amount)?;
         let mut query = vec![
             ("login", req.login.to_string()),
-            ("amount", req.amount.to_string()),
+            ("amount", format_amount(amount)),
             ("action", req.action.as_query_value().to_string()),
         ];
         push_opt_string(&mut query, "comment", req.comment);
         self.client
-            .get_with_session("/BalanceAdjustment", query)
+            .get_with_session_idempotent("/BalanceAdjustment", query, idempotency_key)
             .await
     }
 
@@ -376,6 +544,27 @@ impl FinanceApi {
             action: BalanceAction::Withdraw,
             comment,
         })
+        .await
+    }
+
+    /// Same as [`withdraw`](Self::withdraw) but lets the caller supply a stable
+    /// `Idempotency-Key` so a retried withdrawal is not double-applied.
+    pub async fn withdraw_with_idempotency_key(
+        &self,
+        login: i64,
+        amount: f64,
+        comment: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        self.adjust_balance_with_idempotency_key(
+            BalanceAdjustmentRequest {
+                login,
+                amount,
+                action: BalanceAction::Withdraw,
+                comment,
+            },
+            idempotency_key,
+        )
         .await
     }
 }
@@ -432,7 +621,20 @@ impl RawApi {
     }
 }
 
-fn account_query(req: CreateAccountRequest) -> Vec<(&'static str, String)> {
+fn account_query(req: CreateAccountRequest) -> Result<Vec<(&'static str, String)>> {
+    if req.master_password.is_empty() {
+        return Err(Rtx5Error::InvalidInput(
+            "master_password is required".into(),
+        ));
+    }
+    if req.group.is_empty() {
+        return Err(Rtx5Error::InvalidInput("group is required".into()));
+    }
+    let credit = require_opt_finite("Credit", req.credit)?;
+    let margin_call_level = require_opt_finite("MarginCallLevel", req.margin_call_level)?;
+    let stop_out_level = require_opt_finite("StopOutLevel", req.stop_out_level)?;
+    let commission_rate = require_opt_finite("CommissionRate", req.commission_rate)?;
+
     let mut query = vec![("master_pass", req.master_password), ("Group", req.group)];
     push_opt_string(&mut query, "investor_pass", req.investor_password);
     push_opt_u32(&mut query, "Leverage", req.leverage);
@@ -447,14 +649,14 @@ fn account_query(req: CreateAccountRequest) -> Vec<(&'static str, String)> {
     push_opt_string(&mut query, "Company", req.company);
     push_opt_string(&mut query, "Comment", req.comment);
     push_opt_string(&mut query, "Currency", req.currency);
-    push_opt_f64(&mut query, "Credit", req.credit);
+    push_opt_f64(&mut query, "Credit", credit);
     push_opt_string(&mut query, "Status", req.status);
     if let Some(mode) = req.account_mode {
         query.push(("AccountMode", mode.as_query_value().to_string()));
     }
-    push_opt_f64(&mut query, "MarginCallLevel", req.margin_call_level);
-    push_opt_f64(&mut query, "StopOutLevel", req.stop_out_level);
-    push_opt_f64(&mut query, "CommissionRate", req.commission_rate);
+    push_opt_f64(&mut query, "MarginCallLevel", margin_call_level);
+    push_opt_f64(&mut query, "StopOutLevel", stop_out_level);
+    push_opt_f64(&mut query, "CommissionRate", commission_rate);
     push_opt_bool(&mut query, "SwapFree", req.swap_free);
     push_opt_bool(
         &mut query,
@@ -462,7 +664,13 @@ fn account_query(req: CreateAccountRequest) -> Vec<(&'static str, String)> {
         req.negative_balance_protection,
     );
     push_opt_string(&mut query, "MQID", req.mqid);
-    query
+    Ok(query)
+}
+
+/// Validate a [`GroupConfig`] and turn it into a JSON request body.
+fn group_body(config: &GroupConfig) -> Result<Value> {
+    config.validate().map_err(Rtx5Error::InvalidInput)?;
+    Ok(Value::Object(config.to_body()))
 }
 
 fn push_opt_string(
@@ -483,12 +691,296 @@ fn push_opt_u32(query: &mut Vec<(&'static str, String)>, key: &'static str, valu
 
 fn push_opt_f64(query: &mut Vec<(&'static str, String)>, key: &'static str, value: Option<f64>) {
     if let Some(value) = value {
-        query.push((key, value.to_string()));
+        query.push((key, format_amount(value)));
     }
+}
+
+/// Number of decimal places retained when serializing a money/price/lot `f64`.
+///
+/// 8 places covers FX 5-digit pricing, metal/crypto precision, and fractional lot
+/// sizes with margin to spare, while being far below the point where IEEE-754
+/// round-trip noise appears for realistic broker values.
+const MONEY_DECIMAL_PLACES: usize = 8;
+
+/// Serialize a finite `f64` money/price/lot value to a clean decimal string,
+/// stripping IEEE-754 representation noise (deployment-kit+sdk-F04).
+///
+/// `f64::to_string()` is shortest-round-trip, so a value produced by accumulated
+/// CRM arithmetic such as `0.1 + 0.2` would otherwise reach the wire as
+/// `0.30000000000000004`, and `100.00000000000001` as-is. Formatting at a fixed,
+/// bounded precision and then trimming trailing zeros (and any bare decimal point)
+/// collapses that noise back to `0.3` / `100` without altering the intended value
+/// for any realistic broker amount. Non-finite inputs are already rejected upstream
+/// by `require_finite`/`require_positive_*` before reaching serialization.
+pub(crate) fn format_amount(value: f64) -> String {
+    // Render at fixed precision (e.g. "0.30000000", "100.00000000", "-0.00000000").
+    let mut s = format!("{value:.*}", MONEY_DECIMAL_PLACES);
+    if s.contains('.') {
+        // Drop trailing fractional zeros, then a now-bare trailing '.'.
+        s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    // Normalize values that round to zero (incl. "-0" / a lone "-" left after
+    // trimming "-0.00000000") to a canonical "0" with no sign.
+    if s.is_empty() || s == "-" || s == "-0" {
+        return "0".to_string();
+    }
+    s
 }
 
 fn push_opt_bool(query: &mut Vec<(&'static str, String)>, key: &'static str, value: Option<bool>) {
     if let Some(value) = value {
         query.push((key, value.to_string()));
+    }
+}
+
+/// Reject non-finite numbers (`NaN`, `inf`, `-inf`) before they are serialized
+/// into a query/body, where they would otherwise become the literal strings
+/// `"NaN"`/`"inf"` and silently corrupt a money/price field.
+pub(crate) fn require_finite(field: &'static str, value: f64) -> Result<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Rtx5Error::InvalidInput(format!(
+            "{field} must be a finite number, got {value}"
+        )))
+    }
+}
+
+/// Validate a monetary amount: must be finite and strictly positive.
+pub(crate) fn require_positive_amount(field: &'static str, value: f64) -> Result<f64> {
+    let value = require_finite(field, value)?;
+    if value > 0.0 {
+        Ok(value)
+    } else {
+        Err(Rtx5Error::InvalidInput(format!(
+            "{field} must be greater than zero, got {value}"
+        )))
+    }
+}
+
+/// Validate an optional finite number (e.g. price/SL/TP) when present.
+pub(crate) fn require_opt_finite(field: &'static str, value: Option<f64>) -> Result<Option<f64>> {
+    value.map(|v| require_finite(field, v)).transpose()
+}
+
+/// Validate a lot size: must be finite and strictly positive.
+pub(crate) fn require_positive_lots(field: &'static str, value: f64) -> Result<f64> {
+    require_positive_amount(field, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // deploy-sdk-14: NaN/inf are rejected, not stringified into the query.
+    #[test]
+    fn require_finite_rejects_non_finite() {
+        assert!(require_finite("x", f64::NAN).is_err());
+        assert!(require_finite("x", f64::INFINITY).is_err());
+        assert!(require_finite("x", f64::NEG_INFINITY).is_err());
+        assert_eq!(require_finite("x", 1.5).unwrap(), 1.5);
+    }
+
+    // deploy-sdk-14: monetary amounts must be finite and strictly positive.
+    #[test]
+    fn require_positive_amount_rejects_zero_and_negative() {
+        assert!(require_positive_amount("amount", 0.0).is_err());
+        assert!(require_positive_amount("amount", -5.0).is_err());
+        assert!(require_positive_amount("amount", f64::NAN).is_err());
+        assert_eq!(require_positive_amount("amount", 10.0).unwrap(), 10.0);
+    }
+
+    #[test]
+    fn require_opt_finite_passes_none_and_finite() {
+        assert_eq!(require_opt_finite("p", None).unwrap(), None);
+        assert_eq!(require_opt_finite("p", Some(2.0)).unwrap(), Some(2.0));
+        assert!(require_opt_finite("p", Some(f64::INFINITY)).is_err());
+    }
+
+    // deploy-sdk-14: account_query rejects a non-finite credit/level.
+    #[test]
+    fn account_query_rejects_non_finite_credit() {
+        let req = CreateAccountRequest {
+            master_password: "pw".into(),
+            group: "demo/STD".into(),
+            credit: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(account_query(req).is_err());
+    }
+
+    #[test]
+    fn account_query_requires_master_password_and_group() {
+        let mut req = CreateAccountRequest {
+            master_password: String::new(),
+            group: "demo/STD".into(),
+            ..Default::default()
+        };
+        assert!(account_query(req.clone()).is_err());
+        req.master_password = "pw".into();
+        req.group = String::new();
+        assert!(account_query(req).is_err());
+    }
+
+    // deploy-sdk-19: group_body validates leverage/spread bounds before sending.
+    #[test]
+    fn group_body_validates_bounds() {
+        let mut cfg = GroupConfig::new("demo/STD");
+        cfg.leverage = Some(0);
+        assert!(group_body(&cfg).is_err());
+        cfg.leverage = Some(MAX_GROUP_LEVERAGE + 1);
+        assert!(group_body(&cfg).is_err());
+        cfg.leverage = Some(100);
+        cfg.spread = Some(-1.0);
+        assert!(group_body(&cfg).is_err());
+        cfg.spread = Some(1.5);
+        cfg.contract_size = Some(0.0);
+        assert!(group_body(&cfg).is_err());
+        cfg.contract_size = Some(100000.0);
+        let body = group_body(&cfg).unwrap();
+        assert_eq!(body["name"], "demo/STD");
+        assert_eq!(body["leverage"], 100);
+    }
+
+    // deploy-sdk-19: stop-out must not exceed margin-call.
+    #[test]
+    fn group_body_rejects_stopout_above_margincall() {
+        let mut cfg = GroupConfig::new("demo/STD");
+        cfg.margin_call_level = Some(50.0);
+        cfg.stop_out_level = Some(80.0);
+        assert!(group_body(&cfg).is_err());
+        cfg.stop_out_level = Some(30.0);
+        assert!(group_body(&cfg).is_ok());
+    }
+
+    // deployment-kit+sdk-F01: a public API to thread a stable Idempotency-Key
+    // across caller-level retries now exists for every money/order/account-create
+    // method. A blank caller-supplied key is rejected with InvalidInput *before*
+    // any network I/O; a non-blank key flows through to the request path (which then
+    // fails with NotConnected only because no session is established in this test).
+    // This proves the key is validated and carried, not silently dropped.
+    fn offline_client() -> Rtx5Client {
+        // Loopback http base needs no opt-in and performs no network in these tests.
+        Rtx5Client::new("http://127.0.0.1:65000").unwrap()
+    }
+
+    #[tokio::test]
+    async fn deposit_with_blank_idempotency_key_is_rejected_before_io() {
+        let client = offline_client();
+        let err = client
+            .finance()
+            .deposit_with_idempotency_key(100, 50.0, None, Some("   ".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Rtx5Error::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn deposit_with_valid_key_reaches_session_check() {
+        let client = offline_client();
+        // A non-blank key passes validation; the call then fails only because no
+        // session is connected -> the key was accepted and threaded through.
+        let err = client
+            .finance()
+            .deposit_with_idempotency_key(100, 50.0, None, Some("stable-key-123".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Rtx5Error::NotConnected), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn money_and_order_idempotent_methods_validate_inputs_first() {
+        let client = offline_client();
+        // Amount/lot validation still runs before the idempotency machinery, even on
+        // the *_with_idempotency_key variants (logic preserved).
+        assert!(matches!(
+            client
+                .finance()
+                .deposit_with_idempotency_key(1, 0.0, None, Some("k".into()))
+                .await
+                .unwrap_err(),
+            Rtx5Error::InvalidInput(_)
+        ));
+        assert!(matches!(
+            client
+                .finance()
+                .adjust_balance_with_idempotency_key(
+                    BalanceAdjustmentRequest {
+                        login: 1,
+                        amount: -1.0,
+                        action: BalanceAction::Credit,
+                        comment: None,
+                    },
+                    Some("k".into()),
+                )
+                .await
+                .unwrap_err(),
+            Rtx5Error::InvalidInput(_)
+        ));
+        assert!(matches!(
+            client
+                .trading()
+                .send_order_with_idempotency_key(
+                    OrderSendRequest {
+                        login: 1,
+                        symbol: "EURUSD".into(),
+                        operation: "buy".into(),
+                        lots: 0.0,
+                        price: None,
+                        stop_loss: None,
+                        take_profit: None,
+                    },
+                    Some("k".into()),
+                )
+                .await
+                .unwrap_err(),
+            Rtx5Error::InvalidInput(_)
+        ));
+    }
+
+    // deployment-kit+sdk-F04: money/price/lot f64 values are serialized without
+    // IEEE-754 representation noise. Float arithmetic like 0.1 + 0.2 and
+    // 100.00000000000001 must reach the wire as clean decimals, not their noisy
+    // shortest-round-trip Display form.
+    #[test]
+    fn format_amount_strips_float_noise() {
+        assert_eq!(format_amount(0.1 + 0.2), "0.3");
+        assert_eq!(format_amount(100.000_000_000_000_01), "100");
+        assert_eq!(format_amount(100.0), "100");
+        assert_eq!(format_amount(0.0), "0");
+        assert_eq!(format_amount(1234.5), "1234.5");
+        assert_eq!(format_amount(0.01), "0.01");
+        // Legitimate sub-cent / FX precision within the 8-place budget is preserved.
+        assert_eq!(format_amount(1.234_567_8), "1.2345678");
+        // Negative residue must not render as "-0".
+        assert_eq!(format_amount(-0.0), "0");
+        // A normal negative is unaffected (sign preserved).
+        assert_eq!(format_amount(-2.5), "-2.5");
+    }
+
+    // deployment-kit+sdk-F04: confirm the serializer is what push_opt_f64 uses, so
+    // price/SL/TP/Credit fields are normalized too (not just the money helpers).
+    #[test]
+    fn push_opt_f64_uses_clean_serialization() {
+        let mut q: Vec<(&'static str, String)> = Vec::new();
+        push_opt_f64(&mut q, "price", Some(0.1 + 0.2));
+        push_opt_f64(&mut q, "skip", None);
+        assert_eq!(q, vec![("price", "0.3".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn create_account_with_blank_idempotency_key_is_rejected_before_io() {
+        let client = offline_client();
+        let req = CreateAccountRequest {
+            master_password: "pw".into(),
+            group: "demo/STD".into(),
+            ..Default::default()
+        };
+        let err = client
+            .accounts()
+            .create_trading_account_with_idempotency_key(req, Some("".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Rtx5Error::InvalidInput(_)), "got {err:?}");
     }
 }

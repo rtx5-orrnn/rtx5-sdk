@@ -171,3 +171,124 @@ pub struct GroupTimeRangeRequest {
 pub struct RawResponse {
     pub value: Value,
 }
+
+/// Validated trading-group configuration.
+///
+/// Replaces passing an arbitrary `serde_json::Value` straight to
+/// `/GroupCreate` / `/GroupUpdate`: the bounded fields are range-checked by
+/// [`GroupConfig::validate`] before the request is sent, so a typo'd leverage or
+/// a negative spread can never reach the backend. Backend-specific extras that
+/// the SDK does not model can still be supplied via [`GroupConfig::extra`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupConfig {
+    /// Group name/path, e.g. `demo/STD`.
+    pub name: String,
+    /// Display currency for the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// Default leverage (1..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leverage: Option<u32>,
+    /// Spread in points (>= 0, finite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<f64>,
+    /// Contract size (> 0, finite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_size: Option<f64>,
+    /// Margin-call level percentage (>= 0, finite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_call_level: Option<f64>,
+    /// Stop-out level percentage (>= 0, finite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_out_level: Option<f64>,
+    /// Free-form backend-specific fields not modelled above. Merged into the
+    /// request body verbatim.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Upper bound for group leverage; rejects obviously bogus values.
+pub const MAX_GROUP_LEVERAGE: u32 = 10_000;
+
+impl GroupConfig {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Range-check the bounded fields. Returns the offending field message on
+    /// failure (mapped to `Rtx5Error::InvalidInput` by the caller).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("group name is required".into());
+        }
+        if let Some(lev) = self.leverage {
+            if lev == 0 || lev > MAX_GROUP_LEVERAGE {
+                return Err(format!(
+                    "leverage must be between 1 and {MAX_GROUP_LEVERAGE}, got {lev}"
+                ));
+            }
+        }
+        check_finite_min("spread", self.spread, 0.0)?;
+        check_positive("contract_size", self.contract_size)?;
+        check_finite_min("margin_call_level", self.margin_call_level, 0.0)?;
+        check_finite_min("stop_out_level", self.stop_out_level, 0.0)?;
+        if let (Some(mc), Some(so)) = (self.margin_call_level, self.stop_out_level) {
+            if so > mc {
+                return Err(format!(
+                    "stop_out_level ({so}) must not exceed margin_call_level ({mc})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialize into the request body after validation succeeds. Modelled fields
+    /// win over any same-named key in `extra`.
+    pub(crate) fn to_body(&self) -> serde_json::Map<String, Value> {
+        let mut map = self.extra.clone();
+        map.insert("name".into(), Value::String(self.name.clone()));
+        if let Some(currency) = &self.currency {
+            map.insert("currency".into(), Value::String(currency.clone()));
+        }
+        if let Some(leverage) = self.leverage {
+            map.insert("leverage".into(), Value::from(leverage));
+        }
+        insert_opt_f64(&mut map, "spread", self.spread);
+        insert_opt_f64(&mut map, "contract_size", self.contract_size);
+        insert_opt_f64(&mut map, "margin_call_level", self.margin_call_level);
+        insert_opt_f64(&mut map, "stop_out_level", self.stop_out_level);
+        map
+    }
+}
+
+fn check_finite_min(field: &str, value: Option<f64>, min: f64) -> std::result::Result<(), String> {
+    if let Some(v) = value {
+        if !v.is_finite() {
+            return Err(format!("{field} must be finite, got {v}"));
+        }
+        if v < min {
+            return Err(format!("{field} must be >= {min}, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_positive(field: &str, value: Option<f64>) -> std::result::Result<(), String> {
+    if let Some(v) = value {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("{field} must be a finite value > 0, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn insert_opt_f64(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<f64>) {
+    if let Some(v) = value {
+        if let Some(num) = serde_json::Number::from_f64(v) {
+            map.insert(key.to_string(), Value::Number(num));
+        }
+    }
+}
