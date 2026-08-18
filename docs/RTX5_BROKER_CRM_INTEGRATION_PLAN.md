@@ -100,11 +100,14 @@ rtx5-sdk = { git = "https://github.com/rtx5-orrnn/rtx5-sdk.git", branch = "main"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Use release tags for production:
+After an approved `v0.2.0` release tag has been created, production consumers can pin it:
 
 ```toml
-rtx5-sdk = { git = "https://github.com/rtx5-orrnn/rtx5-sdk.git", tag = "v0.1.0" }
+rtx5-sdk = { git = "https://github.com/rtx5-orrnn/rtx5-sdk.git", tag = "v0.2.0" }
 ```
+
+Until that tag exists, pin an approved exact commit rather than assuming that
+the package version means a release was published.
 
 Environment variables:
 
@@ -205,7 +208,9 @@ CRM can use SDK market-data helpers for admin panels, dashboards, and lightweigh
 let tick = client.market_data().last_tick(["EURUSD", "XAUUSD"]).await?;
 ```
 
-For trading terminals or high-frequency quote screens, use RTX5 streaming endpoints from the CRM/backend architecture instead of polling too aggressively.
+The Rust SDK does not implement a confirmed RTX5 streaming contract. Trading
+terminals and high-frequency quote screens need a separately verified
+CRM/backend streaming source; do not infer one from this polling helper.
 
 ## Finance
 
@@ -368,9 +373,10 @@ Before production:
 Use semantic versioning:
 
 ```text
-v0.1.x - first broker integration and compatibility fixes
-v0.2.x - typed response models and more modules
-v1.0.0 - stable broker-facing SDK contract
+v0.1.x - historical first integration and compatibility work
+v0.2.x - transport hardening and exact-decimal request support; responses remain opaque
+future (uncommitted) - typed response models only after authoritative schemas or fixtures exist
+v1.0.0 - stable broker-facing SDK contract after contract and live validation
 ```
 
 Broker CRM production deployments should pin a release tag.

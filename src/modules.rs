@@ -147,7 +147,7 @@ impl AuthApi {
 
     /// Legacy `GET /Connect` login. **Deprecated:** the manager password is sent
     /// in the query string. Retained only for backends that have not migrated to
-    /// [`login_v2`]; prefer [`Rtx5Client::connect`].
+    /// [`login_v2`](Self::login_v2); prefer [`Rtx5Client::connect`].
     #[deprecated(note = "sends the manager password in the URL; use login_v2/connect instead")]
     pub async fn connect_manager_legacy(&self, req: ManagerLoginRequest) -> Result<Session> {
         Self::validate_login(&req)?;
@@ -198,12 +198,9 @@ impl AccountsApi {
     /// Same as [`create_trading_account`](Self::create_trading_account) but lets the
     /// caller supply a stable `Idempotency-Key`.
     ///
-    /// `AccountCreate` is non-idempotent server-side: a caller-level retry (e.g. a
-    /// CRM that re-invokes after a timeout) would otherwise create a second account
-    /// because the auto-generated key differs on every call. Thread one stable key
-    /// across your own retries of the *same logical* account creation so the backend
-    /// can de-duplicate. `None` falls back to a fresh auto-generated key (no
-    /// cross-call dedup).
+    /// Thread one stable key across caller-level retries of the *same logical*
+    /// account creation to reuse the same header value. `None` generates a fresh
+    /// key on each call. Backend de-duplication semantics are unverified.
     pub async fn create_trading_account_with_idempotency_key(
         &self,
         req: CreateAccountRequest,
@@ -215,14 +212,34 @@ impl AccountsApi {
             .await
     }
 
+    /// Exact-decimal counterpart to [`create_trading_account`](Self::create_trading_account).
+    pub async fn create_trading_account_exact(
+        &self,
+        req: CreateAccountExactRequest,
+    ) -> Result<Value> {
+        self.create_trading_account_exact_with_idempotency_key(req, None)
+            .await
+    }
+
+    pub async fn create_trading_account_exact_with_idempotency_key(
+        &self,
+        req: CreateAccountExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let query = account_exact_query(req)?;
+        self.client
+            .get_with_session_idempotent("/AccountCreate", query, idempotency_key)
+            .await
+    }
+
     pub async fn create_and_deposit(&self, req: CreateAccountAndDepositRequest) -> Result<Value> {
         self.create_and_deposit_with_idempotency_key(req, None)
             .await
     }
 
     /// Same as [`create_and_deposit`](Self::create_and_deposit) but lets the caller
-    /// supply a stable `Idempotency-Key` so a retried call does not create a second
-    /// account / double-credit the opening deposit. See
+    /// supply a stable `Idempotency-Key` so caller-level retries reuse the same
+    /// header value. Backend de-duplication semantics are unverified. See
     /// [`create_trading_account_with_idempotency_key`](Self::create_trading_account_with_idempotency_key).
     pub async fn create_and_deposit_with_idempotency_key(
         &self,
@@ -232,6 +249,28 @@ impl AccountsApi {
         let amount = require_positive_amount("amount", req.amount)?;
         let mut query = account_query(req.account)?;
         query.push(("amount", format_amount(amount)));
+        self.client
+            .get_with_session_idempotent("/AccountCreateAndDeposit", query, idempotency_key)
+            .await
+    }
+
+    /// Exact-decimal counterpart to [`create_and_deposit`](Self::create_and_deposit).
+    pub async fn create_and_deposit_exact(
+        &self,
+        req: CreateAccountAndDepositExactRequest,
+    ) -> Result<Value> {
+        self.create_and_deposit_exact_with_idempotency_key(req, None)
+            .await
+    }
+
+    pub async fn create_and_deposit_exact_with_idempotency_key(
+        &self,
+        req: CreateAccountAndDepositExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        require_positive_decimal("amount", req.amount)?;
+        let mut query = account_exact_query(req.account)?;
+        query.push(("amount", req.amount.to_string()));
         self.client
             .get_with_session_idempotent("/AccountCreateAndDeposit", query, idempotency_key)
             .await
@@ -302,7 +341,7 @@ impl GroupsApi {
 
     pub async fn delete(&self, group: impl Into<String>) -> Result<Value> {
         self.client
-            .get_with_session("/GroupDelete", vec![("group", group.into())])
+            .get_with_session_no_replay("/GroupDelete", vec![("group", group.into())])
             .await
     }
 }
@@ -381,10 +420,9 @@ impl TradingApi {
     }
 
     /// Same as [`send_order`](Self::send_order) but lets the caller supply a stable
-    /// `Idempotency-Key`. A caller-level retry of the *same* order send (e.g. after a
-    /// timeout) reusing one key lets the backend reject the duplicate instead of
-    /// opening a second position. `None` auto-generates a fresh key (no cross-call
-    /// dedup).
+    /// `Idempotency-Key`. Reuse one key for caller-level retries of the *same*
+    /// logical order send to reuse the header value. `None` generates a fresh key
+    /// on each call. Backend de-duplication semantics are unverified.
     pub async fn send_order_with_idempotency_key(
         &self,
         req: OrderSendRequest,
@@ -403,8 +441,32 @@ impl TradingApi {
         push_opt_f64(&mut query, "price", price);
         push_opt_f64(&mut query, "stoploss", stop_loss);
         push_opt_f64(&mut query, "takeprofit", take_profit);
-        // State-changing order entry: idempotency-key prevents a retried send
-        // from opening a duplicate position.
+        // State-changing order entry: attach the caller-supplied or generated
+        // idempotency-key. Backend de-duplication semantics are unverified.
+        self.client
+            .get_with_session_idempotent("/OrderSend", query, idempotency_key)
+            .await
+    }
+
+    pub async fn send_order_exact(&self, req: OrderSendExactRequest) -> Result<Value> {
+        self.send_order_exact_with_idempotency_key(req, None).await
+    }
+
+    pub async fn send_order_exact_with_idempotency_key(
+        &self,
+        req: OrderSendExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        require_positive_decimal("lots", req.lots)?;
+        let mut query = vec![
+            ("login", req.login.to_string()),
+            ("symbol", req.symbol),
+            ("operation", req.operation),
+            ("lots", req.lots.to_string()),
+        ];
+        push_opt_decimal(&mut query, "price", req.price);
+        push_opt_decimal(&mut query, "stoploss", req.stop_loss);
+        push_opt_decimal(&mut query, "takeprofit", req.take_profit);
         self.client
             .get_with_session_idempotent("/OrderSend", query, idempotency_key)
             .await
@@ -415,7 +477,8 @@ impl TradingApi {
     }
 
     /// Same as [`close_order`](Self::close_order) but lets the caller supply a stable
-    /// `Idempotency-Key` so a retried close is de-duplicated server-side.
+    /// `Idempotency-Key`. Reusing a caller-supplied key reuses the header value;
+    /// backend de-duplication semantics are unverified.
     pub async fn close_order_with_idempotency_key(
         &self,
         req: OrderCloseRequest,
@@ -435,12 +498,35 @@ impl TradingApi {
             .await
     }
 
+    pub async fn close_order_exact(&self, req: OrderCloseExactRequest) -> Result<Value> {
+        self.close_order_exact_with_idempotency_key(req, None).await
+    }
+
+    pub async fn close_order_exact_with_idempotency_key(
+        &self,
+        req: OrderCloseExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        if let Some(lots) = req.lots {
+            require_positive_decimal("lots", lots)?;
+        }
+        let mut query = vec![
+            ("login", req.login.to_string()),
+            ("ticket", req.ticket.to_string()),
+        ];
+        push_opt_decimal(&mut query, "lots", req.lots);
+        self.client
+            .get_with_session_idempotent("/OrderClose", query, idempotency_key)
+            .await
+    }
+
     pub async fn modify_order(&self, req: OrderModifyRequest) -> Result<Value> {
         self.modify_order_with_idempotency_key(req, None).await
     }
 
     /// Same as [`modify_order`](Self::modify_order) but lets the caller supply a
-    /// stable `Idempotency-Key` so a retried modify is de-duplicated server-side.
+    /// stable `Idempotency-Key`. Reusing a caller-supplied key reuses the header
+    /// value; backend de-duplication semantics are unverified.
     pub async fn modify_order_with_idempotency_key(
         &self,
         req: OrderModifyRequest,
@@ -456,6 +542,28 @@ impl TradingApi {
         push_opt_f64(&mut query, "price", price);
         push_opt_f64(&mut query, "stoploss", stop_loss);
         push_opt_f64(&mut query, "takeprofit", take_profit);
+        self.client
+            .get_with_session_idempotent("/OrderModify", query, idempotency_key)
+            .await
+    }
+
+    pub async fn modify_order_exact(&self, req: OrderModifyExactRequest) -> Result<Value> {
+        self.modify_order_exact_with_idempotency_key(req, None)
+            .await
+    }
+
+    pub async fn modify_order_exact_with_idempotency_key(
+        &self,
+        req: OrderModifyExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        let mut query = vec![
+            ("login", req.login.to_string()),
+            ("ticket", req.ticket.to_string()),
+        ];
+        push_opt_decimal(&mut query, "price", req.price);
+        push_opt_decimal(&mut query, "stoploss", req.stop_loss);
+        push_opt_decimal(&mut query, "takeprofit", req.take_profit);
         self.client
             .get_with_session_idempotent("/OrderModify", query, idempotency_key)
             .await
@@ -483,11 +591,9 @@ impl FinanceApi {
     /// Same as [`deposit`](Self::deposit) but lets the caller supply a stable
     /// `Idempotency-Key`.
     ///
-    /// A network blip plus a naive caller-level retry of `deposit(...)` would
-    /// otherwise double-credit the account, because each call auto-generates a new
-    /// key the backend treats as a distinct request. Thread one stable key across
-    /// your own retries of the *same logical* deposit so the backend can de-duplicate.
-    /// `None` falls back to a fresh auto-generated key (no cross-call dedup).
+    /// Thread one stable key across caller-level retries of the *same logical*
+    /// deposit to reuse the same header value. `None` generates a fresh key on
+    /// each call. Backend de-duplication semantics are unverified.
     pub async fn deposit_with_idempotency_key(
         &self,
         login: i64,
@@ -501,8 +607,33 @@ impl FinanceApi {
             ("amount", format_amount(amount)),
         ];
         push_opt_string(&mut query, "comment", comment);
-        // State-changing money movement: attach an Idempotency-Key so a retry
-        // does not double-credit the account.
+        // State-changing money movement: attach the caller-supplied or generated
+        // Idempotency-Key. Backend de-duplication semantics are unverified.
+        self.client
+            .get_with_session_idempotent("/Deposit", query, idempotency_key)
+            .await
+    }
+
+    pub async fn deposit_exact(
+        &self,
+        login: i64,
+        amount: DecimalValue,
+        comment: Option<String>,
+    ) -> Result<Value> {
+        self.deposit_exact_with_idempotency_key(login, amount, comment, None)
+            .await
+    }
+
+    pub async fn deposit_exact_with_idempotency_key(
+        &self,
+        login: i64,
+        amount: DecimalValue,
+        comment: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        require_positive_decimal("amount", amount)?;
+        let mut query = vec![("login", login.to_string()), ("amount", amount.to_string())];
+        push_opt_string(&mut query, "comment", comment);
         self.client
             .get_with_session_idempotent("/Deposit", query, idempotency_key)
             .await
@@ -513,7 +644,8 @@ impl FinanceApi {
     }
 
     /// Same as [`adjust_balance`](Self::adjust_balance) but lets the caller supply a
-    /// stable `Idempotency-Key` so a retried adjustment is not double-applied. See
+    /// stable `Idempotency-Key`. Reusing a caller-supplied key reuses the header
+    /// value; backend de-duplication semantics are unverified. See
     /// [`deposit_with_idempotency_key`](Self::deposit_with_idempotency_key).
     pub async fn adjust_balance_with_idempotency_key(
         &self,
@@ -524,6 +656,28 @@ impl FinanceApi {
         let mut query = vec![
             ("login", req.login.to_string()),
             ("amount", format_amount(amount)),
+            ("action", req.action.as_query_value().to_string()),
+        ];
+        push_opt_string(&mut query, "comment", req.comment);
+        self.client
+            .get_with_session_idempotent("/BalanceAdjustment", query, idempotency_key)
+            .await
+    }
+
+    pub async fn adjust_balance_exact(&self, req: BalanceAdjustmentExactRequest) -> Result<Value> {
+        self.adjust_balance_exact_with_idempotency_key(req, None)
+            .await
+    }
+
+    pub async fn adjust_balance_exact_with_idempotency_key(
+        &self,
+        req: BalanceAdjustmentExactRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        require_positive_decimal("amount", req.amount)?;
+        let mut query = vec![
+            ("login", req.login.to_string()),
+            ("amount", req.amount.to_string()),
             ("action", req.action.as_query_value().to_string()),
         ];
         push_opt_string(&mut query, "comment", req.comment);
@@ -548,7 +702,8 @@ impl FinanceApi {
     }
 
     /// Same as [`withdraw`](Self::withdraw) but lets the caller supply a stable
-    /// `Idempotency-Key` so a retried withdrawal is not double-applied.
+    /// `Idempotency-Key`. Reusing a caller-supplied key reuses the header value;
+    /// backend de-duplication semantics are unverified.
     pub async fn withdraw_with_idempotency_key(
         &self,
         login: i64,
@@ -558,6 +713,35 @@ impl FinanceApi {
     ) -> Result<Value> {
         self.adjust_balance_with_idempotency_key(
             BalanceAdjustmentRequest {
+                login,
+                amount,
+                action: BalanceAction::Withdraw,
+                comment,
+            },
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn withdraw_exact(
+        &self,
+        login: i64,
+        amount: DecimalValue,
+        comment: Option<String>,
+    ) -> Result<Value> {
+        self.withdraw_exact_with_idempotency_key(login, amount, comment, None)
+            .await
+    }
+
+    pub async fn withdraw_exact_with_idempotency_key(
+        &self,
+        login: i64,
+        amount: DecimalValue,
+        comment: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        self.adjust_balance_exact_with_idempotency_key(
+            BalanceAdjustmentExactRequest {
                 login,
                 amount,
                 action: BalanceAction::Withdraw,
@@ -608,7 +792,7 @@ impl ReportsApi {
 
 impl RawApi {
     pub async fn get(&self, path: &str, query: Vec<(&str, String)>) -> Result<Value> {
-        self.client.get_with_session(path, query).await
+        self.client.get_with_session_no_replay(path, query).await
     }
 
     pub async fn post_json(
@@ -667,6 +851,48 @@ fn account_query(req: CreateAccountRequest) -> Result<Vec<(&'static str, String)
     Ok(query)
 }
 
+fn account_exact_query(req: CreateAccountExactRequest) -> Result<Vec<(&'static str, String)>> {
+    if req.master_password.is_empty() {
+        return Err(Rtx5Error::InvalidInput(
+            "master_password is required".into(),
+        ));
+    }
+    if req.group.is_empty() {
+        return Err(Rtx5Error::InvalidInput("group is required".into()));
+    }
+
+    let mut query = vec![("master_pass", req.master_password), ("Group", req.group)];
+    push_opt_string(&mut query, "investor_pass", req.investor_password);
+    push_opt_u32(&mut query, "Leverage", req.leverage);
+    push_opt_string(&mut query, "FirstName", req.first_name);
+    push_opt_string(&mut query, "LastName", req.last_name);
+    push_opt_string(&mut query, "Email", req.email);
+    push_opt_string(&mut query, "Phone", req.phone);
+    push_opt_string(&mut query, "Country", req.country);
+    push_opt_string(&mut query, "City", req.city);
+    push_opt_string(&mut query, "Address", req.address);
+    push_opt_string(&mut query, "ZipCode", req.zip_code);
+    push_opt_string(&mut query, "Company", req.company);
+    push_opt_string(&mut query, "Comment", req.comment);
+    push_opt_string(&mut query, "Currency", req.currency);
+    push_opt_decimal(&mut query, "Credit", req.credit);
+    push_opt_string(&mut query, "Status", req.status);
+    if let Some(mode) = req.account_mode {
+        query.push(("AccountMode", mode.as_query_value().to_string()));
+    }
+    push_opt_decimal(&mut query, "MarginCallLevel", req.margin_call_level);
+    push_opt_decimal(&mut query, "StopOutLevel", req.stop_out_level);
+    push_opt_decimal(&mut query, "CommissionRate", req.commission_rate);
+    push_opt_bool(&mut query, "SwapFree", req.swap_free);
+    push_opt_bool(
+        &mut query,
+        "NegativeBalanceProtection",
+        req.negative_balance_protection,
+    );
+    push_opt_string(&mut query, "MQID", req.mqid);
+    Ok(query)
+}
+
 /// Validate a [`GroupConfig`] and turn it into a JSON request body.
 fn group_body(config: &GroupConfig) -> Result<Value> {
     config.validate().map_err(Rtx5Error::InvalidInput)?;
@@ -692,6 +918,16 @@ fn push_opt_u32(query: &mut Vec<(&'static str, String)>, key: &'static str, valu
 fn push_opt_f64(query: &mut Vec<(&'static str, String)>, key: &'static str, value: Option<f64>) {
     if let Some(value) = value {
         query.push((key, format_amount(value)));
+    }
+}
+
+fn push_opt_decimal(
+    query: &mut Vec<(&'static str, String)>,
+    key: &'static str,
+    value: Option<DecimalValue>,
+) {
+    if let Some(value) = value {
+        query.push((key, value.to_string()));
     }
 }
 
@@ -768,9 +1004,23 @@ pub(crate) fn require_positive_lots(field: &'static str, value: f64) -> Result<f
     require_positive_amount(field, value)
 }
 
+fn require_positive_decimal(field: &'static str, value: DecimalValue) -> Result<DecimalValue> {
+    if value.is_positive() {
+        Ok(value)
+    } else {
+        Err(Rtx5Error::InvalidInput(format!(
+            "{field} must be greater than zero, got {value}"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     // deploy-sdk-14: NaN/inf are rejected, not stringified into the query.
     #[test]
@@ -862,6 +1112,80 @@ mod tests {
     fn offline_client() -> Rtx5Client {
         // Loopback http base needs no opt-in and performs no network in these tests.
         Rtx5Client::new("http://127.0.0.1:65000").unwrap()
+    }
+
+    fn unavailable_loopback_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    fn assert_secret_safe_connect_error(error: &Rtx5Error, secret: &str) {
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            !display.contains(secret),
+            "secret leaked in Display: {display}"
+        );
+        assert!(!debug.contains(secret), "secret leaked in Debug: {debug}");
+        assert!(
+            display.contains("http transport error") && display.contains("error sending request"),
+            "useful transport diagnostics were lost: {display}"
+        );
+        match error {
+            Rtx5Error::Transport(source) => {
+                assert!(
+                    source.is_connect(),
+                    "connect classification was lost: {source:?}"
+                );
+                assert!(source.source().is_some(), "transport source chain was lost");
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn legacy_connect_transport_error_redacts_manager_password() {
+        let secret = "LEGACY_SENTINEL_MANAGER_PASSWORD";
+        let client = Rtx5Client::new(unavailable_loopback_url()).unwrap();
+        let error = client
+            .auth()
+            .connect_manager_legacy(ManagerLoginRequest {
+                user: "manager".into(),
+                password: secret.into(),
+                server: "server".into(),
+                broker_id: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert_secret_safe_connect_error(&error, secret);
+    }
+
+    #[tokio::test]
+    async fn account_create_transport_error_redacts_trader_password() {
+        let secret = "TRADER_SENTINEL_MASTER_PASSWORD";
+        let client = Rtx5Client::new(unavailable_loopback_url()).unwrap();
+        client
+            .save_session(Session {
+                token: "access-token".into(),
+                broker_id: None,
+                raw: serde_json::json!({"token": "access-token"}),
+            })
+            .await;
+        let error = client
+            .accounts()
+            .create_trading_account(CreateAccountRequest {
+                master_password: secret.into(),
+                group: "demo/STD".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+
+        assert_secret_safe_connect_error(&error, secret);
     }
 
     #[tokio::test]
@@ -982,5 +1306,102 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Rtx5Error::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn exact_account_query_preserves_all_decimal_digits_and_optional_values() {
+        let query = account_exact_query(CreateAccountExactRequest {
+            master_password: "pw".into(),
+            group: "demo/STD".into(),
+            credit: Some("0.30000000000000004".parse().unwrap()),
+            margin_call_level: Some("50.123456789012".parse().unwrap()),
+            stop_out_level: Some("-1.25".parse().unwrap()),
+            commission_rate: Some("0".parse().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(query.contains(&("Credit", "0.30000000000000004".into())));
+        assert!(query.contains(&("MarginCallLevel", "50.123456789012".into())));
+        assert!(query.contains(&("StopOutLevel", "-1.25".into())));
+        assert!(query.contains(&("CommissionRate", "0".into())));
+    }
+
+    #[test]
+    fn exact_positive_validation_matches_legacy_amount_and_lot_rules() {
+        assert!(require_positive_decimal("amount", "0".parse().unwrap()).is_err());
+        assert!(require_positive_decimal("amount", "-0.01".parse().unwrap()).is_err());
+        assert!(require_positive_decimal("lots", "0.000000001".parse().unwrap()).is_ok());
+    }
+
+    fn one_request_server() -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn exact_order_wire_preserves_precision_optional_fields_and_idempotency_key() {
+        let (base_url, server) = one_request_server();
+        let client = Rtx5Client::builder()
+            .base_url(base_url)
+            .allow_insecure_http(true)
+            .build()
+            .unwrap();
+        client
+            .save_session(Session {
+                token: "access-token".into(),
+                broker_id: None,
+                raw: serde_json::json!({"token": "access-token"}),
+            })
+            .await;
+        client
+            .trading()
+            .send_order_exact_with_idempotency_key(
+                OrderSendExactRequest {
+                    login: 42,
+                    symbol: "EURUSD".into(),
+                    operation: "buy".into(),
+                    lots: "0.30000000000000004".parse().unwrap(),
+                    price: Some("1.234567890123".parse().unwrap()),
+                    stop_loss: Some("-1.25".parse().unwrap()),
+                    take_profit: None,
+                },
+                Some("stable-exact-key".into()),
+            )
+            .await
+            .unwrap();
+
+        let request = server.join().unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert!(request.contains("GET /OrderSend?"));
+        assert!(request.contains("lots=0.30000000000000004"));
+        assert!(request.contains("price=1.234567890123"));
+        assert!(request.contains("stoploss=-1.25") || request.contains("stoploss=%2D1.25"));
+        assert!(!request.contains("takeprofit="));
+        assert!(lower.contains("idempotency-key: stable-exact-key"));
     }
 }

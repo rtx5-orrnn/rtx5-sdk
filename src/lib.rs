@@ -8,7 +8,7 @@ mod error;
 mod modules;
 mod types;
 
-pub use client::{Rtx5Client, Rtx5ClientBuilder, Session};
+pub use client::{RetryPolicy, Rtx5Client, Rtx5ClientBuilder, Session};
 pub use error::{Result, Rtx5Error};
 pub use modules::{
     AccountsApi, AuthApi, FinanceApi, GroupsApi, MarketDataApi, RawApi, ReportsApi, SymbolsApi,

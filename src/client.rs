@@ -1,13 +1,15 @@
 use crate::error::{Result, Rtx5Error};
 use crate::types::ManagerLoginRequest;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client as HttpClient, Method};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::{Client as HttpClient, Method, StatusCode};
 use serde_json::{Map, Value, json};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Monotonic counter mixed into generated idempotency keys so two keys minted in
 /// the same nanosecond still differ.
@@ -18,39 +20,155 @@ static IDEMPOTENCY_COUNTER: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default TCP/TLS connect timeout for the built-in client (deploy-sdk-16).
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+/// Bounded retry settings for operations explicitly classified as safe reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Rtx5Client {
     pub(crate) inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 pub(crate) struct Inner {
     pub(crate) http: HttpClient,
     pub(crate) base_url: Url,
     pub(crate) broker_id: Option<String>,
     pub(crate) manager_login: Option<String>,
-    pub(crate) manager_password: Option<String>,
+    pub(crate) manager_password: Option<Zeroizing<String>>,
     pub(crate) server: Option<String>,
-    pub(crate) session: RwLock<Option<Session>>,
+    pub(crate) session: RwLock<Option<StoredSession>>,
+    pub(crate) reauth_lock: Mutex<()>,
+    pub(crate) retry_policy: RetryPolicy,
+    pub(crate) max_response_bytes: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Session {
     pub token: String,
     pub broker_id: Option<String>,
     pub raw: Value,
 }
 
-#[derive(Debug, Default)]
+pub(crate) struct StoredSession {
+    token: Zeroizing<String>,
+    broker_id: Option<String>,
+    raw: Value,
+}
+
 pub struct Rtx5ClientBuilder {
     base_url: Option<String>,
     broker_id: Option<String>,
     manager_login: Option<String>,
-    manager_password: Option<String>,
+    manager_password: Option<Zeroizing<String>>,
     server: Option<String>,
     http: Option<HttpClient>,
     allow_insecure_http: bool,
+    retry_policy: RetryPolicy,
+    max_response_bytes: usize,
+}
+
+impl Default for Rtx5ClientBuilder {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            broker_id: None,
+            manager_login: None,
+            manager_password: None,
+            server: None,
+            http: None,
+            allow_insecure_http: false,
+            retry_policy: RetryPolicy::default(),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("token", &"<redacted>")
+            .field("broker_id", &self.broker_id)
+            .field("raw", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Session {
+    pub fn access_token(&self) -> &str {
+        access_token_part(token_ref_from_value(&self.raw).unwrap_or(&self.token))
+    }
+
+    pub fn refresh_token(&self) -> Option<&str> {
+        self.raw
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .or_else(|| refresh_token_part(&self.token))
+    }
+}
+
+impl Zeroize for Session {
+    fn zeroize(&mut self) {
+        self.token.zeroize();
+        zeroize_value(&mut self.raw);
+    }
+}
+
+impl Drop for StoredSession {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.raw);
+    }
+}
+
+impl StoredSession {
+    fn public(&self) -> Session {
+        Session {
+            token: self.token.to_string(),
+            broker_id: self.broker_id.clone(),
+            raw: self.raw.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for Rtx5Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtx5Client")
+            .field("base_url", &self.inner.base_url)
+            .field("broker_id", &self.inner.broker_id)
+            .field("retry_policy", &self.inner.retry_policy)
+            .field("max_response_bytes", &self.inner.max_response_bytes)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Rtx5ClientBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtx5ClientBuilder")
+            .field("base_url", &self.base_url)
+            .field("broker_id", &self.broker_id)
+            .field("manager_login", &self.manager_login)
+            .field("manager_password", &"<redacted>")
+            .field("server", &self.server)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("retry_policy", &self.retry_policy)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
 }
 
 impl Rtx5Client {
@@ -71,7 +189,7 @@ impl Rtx5Client {
     /// Defaults to the secure body-based login (`POST /api/v2/auth/login`) so the
     /// manager password is never placed in a URL/query string. The legacy
     /// `GET /Connect` transport is still reachable via
-    /// [`AuthApi::connect_manager_legacy`] for backends that have not migrated.
+    /// [`crate::AuthApi::connect_manager_legacy`] for backends that have not migrated.
     pub async fn connect(&self) -> Result<Session> {
         self.auth().login_v2(self.manager_login_request()?).await
     }
@@ -85,7 +203,8 @@ impl Rtx5Client {
         let password = self
             .inner
             .manager_password
-            .clone()
+            .as_ref()
+            .map(|password| password.to_string())
             .ok_or(Rtx5Error::MissingConfig("manager_password"))?;
         let server = self
             .inner
@@ -102,13 +221,28 @@ impl Rtx5Client {
     }
 
     pub async fn disconnect(&self) -> Result<Value> {
-        let response = self.get_with_session("/Disconnect", Vec::new()).await?;
-        *self.inner.session.write().await = None;
-        Ok(response)
+        let token = self.bearer_token().await?;
+        // Clear SDK-owned session material before any network result is returned.
+        // Dropping StoredSession zeroizes its token and raw string values.
+        self.inner.session.write().await.take();
+        self.request(
+            Method::GET,
+            "/Disconnect",
+            Vec::new(),
+            None,
+            Some(token),
+            HeaderMap::new(),
+        )
+        .await
     }
 
     pub async fn session(&self) -> Option<Session> {
-        self.inner.session.read().await.clone()
+        self.inner
+            .session
+            .read()
+            .await
+            .as_ref()
+            .map(StoredSession::public)
     }
 
     pub async fn session_token(&self) -> Result<String> {
@@ -119,7 +253,11 @@ impl Rtx5Client {
     }
 
     pub(crate) async fn save_session(&self, session: Session) {
-        *self.inner.session.write().await = Some(session);
+        *self.inner.session.write().await = Some(StoredSession {
+            token: Zeroizing::new(session.token.clone()),
+            broker_id: session.broker_id.clone(),
+            raw: session.raw.clone(),
+        });
     }
 
     pub(crate) async fn get_with_session(
@@ -131,6 +269,25 @@ impl Rtx5Client {
         // Authenticate via `Authorization: Bearer` only. The legacy `?id=<token>`
         // query transport is deprecated server-side and leaks the session token
         // into URLs/proxy logs, so it is never appended here.
+        self.request_safe_read(
+            Method::GET,
+            path,
+            query,
+            None,
+            Some(token),
+            HeaderMap::new(),
+        )
+        .await
+    }
+
+    /// Authenticated GET that is deliberately never retried or reauthenticated.
+    /// Raw API calls and state-changing GET endpoints use this path.
+    pub(crate) async fn get_with_session_no_replay(
+        &self,
+        path: &str,
+        query: Vec<(&str, String)>,
+    ) -> Result<Value> {
+        let token = self.bearer_token().await?;
         self.request(
             Method::GET,
             path,
@@ -142,8 +299,9 @@ impl Rtx5Client {
         .await
     }
 
-    /// Idempotent state-changing GET: same as [`get_with_session`] but attaches an
-    /// `Idempotency-Key` header so a retried mutation is de-duplicated server-side.
+    /// State-changing GET helper: same as [`get_with_session`] but attaches an
+    /// `Idempotency-Key` header. Reusing a caller-supplied key reuses the header;
+    /// backend de-duplication semantics are unverified.
     pub(crate) async fn get_with_session_idempotent(
         &self,
         path: &str,
@@ -204,30 +362,182 @@ impl Rtx5Client {
         headers: HeaderMap,
     ) -> Result<Value> {
         let url = self.url_for(path, &query)?;
-        let mut request = self.inner.http.request(method, url).headers(headers);
+        let response = self
+            .request_attempt(&method, &url, &body, bearer_token.as_deref(), &headers)
+            .await?;
+        response.into_result()
+    }
+
+    async fn request_safe_read(
+        &self,
+        method: Method,
+        path: &str,
+        query: Vec<(&str, String)>,
+        body: Option<Value>,
+        bearer_token: Option<String>,
+        headers: HeaderMap,
+    ) -> Result<Value> {
+        let url = self.url_for(path, &query)?;
+        let failed_token = bearer_token.clone();
+        let first = self
+            .request_with_retries(&method, &url, &body, bearer_token.as_deref(), &headers)
+            .await;
+        if !matches!(
+            first,
+            Err(Rtx5Error::Api {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            })
+        ) {
+            return first;
+        }
+
+        let failed_token = failed_token.ok_or(Rtx5Error::NotConnected)?;
+        self.reauthenticate_if_stale(&failed_token).await?;
+        let fresh_token = self.bearer_token().await?;
+        self.request_attempt(&method, &url, &body, Some(&fresh_token), &headers)
+            .await?
+            .into_result()
+    }
+
+    async fn request_with_retries(
+        &self,
+        method: &Method,
+        url: &Url,
+        body: &Option<Value>,
+        bearer_token: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Value> {
+        let mut retry_number = 0;
+        loop {
+            match self
+                .request_attempt(method, url, body, bearer_token, headers)
+                .await
+            {
+                Ok(response)
+                    if is_retryable_status(response.status)
+                        && retry_number < self.inner.retry_policy.max_retries =>
+                {
+                    let delay = self.retry_delay(&response, retry_number);
+                    tokio::time::sleep(delay.min(self.inner.retry_policy.max_delay)).await;
+                    retry_number += 1;
+                }
+                Ok(response) => return response.into_result(),
+                Err(Rtx5Error::Transport(ref source))
+                    if (source.is_connect() || source.is_timeout())
+                        && retry_number < self.inner.retry_policy.max_retries =>
+                {
+                    let delay = self.exponential_delay(retry_number);
+                    tokio::time::sleep(delay).await;
+                    retry_number += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn exponential_delay(&self, retry_number: u32) -> Duration {
+        self.inner
+            .retry_policy
+            .base_delay
+            .checked_mul(1_u32.checked_shl(retry_number).unwrap_or(u32::MAX))
+            .unwrap_or(self.inner.retry_policy.max_delay)
+            .min(self.inner.retry_policy.max_delay)
+    }
+
+    fn retry_delay(&self, response: &AttemptResponse, retry_number: u32) -> Duration {
+        if response.status == StatusCode::TOO_MANY_REQUESTS {
+            if let Some(delay) = response.retry_after.clone().and_then(parse_retry_after) {
+                return delay.min(self.inner.retry_policy.max_delay);
+            }
+        }
+        self.exponential_delay(retry_number)
+    }
+
+    async fn request_attempt(
+        &self,
+        method: &Method,
+        url: &Url,
+        body: &Option<Value>,
+        bearer_token: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<AttemptResponse> {
+        let mut request = self
+            .inner
+            .http
+            .request(method.clone(), url.clone())
+            .headers(headers.clone());
         if let Some(token) = bearer_token {
             request = request.bearer_auth(token);
         }
         if let Some(body) = body {
-            request = request.json(&body);
+            request = request.json(body);
         }
 
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status();
-        let text = response.text().await?;
-
-        if !status.is_success() {
-            return Err(Rtx5Error::Api { status, body: text });
+        let content_length = response.content_length();
+        if content_length.is_some_and(|length| length > self.inner.max_response_bytes as u64) {
+            return Err(Rtx5Error::ResponseTooLarge {
+                limit: self.inner.max_response_bytes,
+                content_length,
+            });
         }
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mut bytes = Vec::with_capacity(
+            content_length
+                .unwrap_or(0)
+                .min(self.inner.max_response_bytes as u64) as usize,
+        );
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > self.inner.max_response_bytes {
+                return Err(Rtx5Error::ResponseTooLarge {
+                    limit: self.inner.max_response_bytes,
+                    content_length,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Rtx5Error::ResponseDecode)?;
+        Ok(AttemptResponse {
+            status,
+            text,
+            retry_after,
+        })
+    }
 
-        parse_response_text(&text)
+    async fn reauthenticate_if_stale(&self, failed_token: &str) -> Result<()> {
+        let _guard = self.inner.reauth_lock.lock().await;
+        let current_token = self.bearer_token().await?;
+        if current_token != failed_token {
+            return Ok(());
+        }
+        let request = self.manager_login_request()?;
+        self.auth().login_v2(request).await.map(|_| ())
     }
 
     pub(crate) fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<Url> {
+        validate_request_path(path)?;
         let mut url = self.inner.base_url.clone();
         let normalized_path = path.trim_start_matches('/');
-        url.set_path(normalized_path);
-        {
+        let base_path = url.path().trim_end_matches('/');
+        let joined = if normalized_path.is_empty() {
+            if base_path.is_empty() {
+                "/".to_string()
+            } else {
+                base_path.to_string()
+            }
+        } else if base_path.is_empty() || base_path == "/" {
+            format!("/{normalized_path}")
+        } else {
+            format!("{base_path}/{normalized_path}")
+        };
+        url.set_path(&joined);
+        if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {
                 pairs.append_pair(key, value);
@@ -237,13 +547,7 @@ impl Rtx5Client {
     }
 
     pub(crate) fn token_from_value(value: &Value) -> Option<String> {
-        value
-            .get("access_token")
-            .or_else(|| value.get("token"))
-            .or_else(|| value.get("session_token"))
-            .or_else(|| value.get("id"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
+        token_ref_from_value(value).map(ToOwned::to_owned)
     }
 
     pub(crate) fn broker_id_from_value(value: &Value) -> Option<String> {
@@ -271,7 +575,7 @@ impl Rtx5ClientBuilder {
     }
 
     pub fn manager_password(mut self, manager_password: impl Into<String>) -> Self {
-        self.manager_password = Some(manager_password.into());
+        self.manager_password = Some(Zeroizing::new(manager_password.into()));
         self
     }
 
@@ -287,14 +591,44 @@ impl Rtx5ClientBuilder {
 
     /// Opt in to a plaintext `http://` base URL.
     ///
-    /// TLS is required by default ([`SECURITY.md`]). Plaintext is only acceptable
+    /// TLS is required by default (see `docs/SECURITY.md`). Plaintext is only acceptable
     /// for loopback/LAN/VPN testing; production traffic must use `https://`.
     pub fn allow_insecure_http(mut self, allow: bool) -> Self {
         self.allow_insecure_http = allow;
         self
     }
 
+    /// Replace the safe-read retry policy. Set `max_retries` to zero to disable
+    /// retries while retaining one initial attempt.
+    pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Set the maximum accepted response body size for every SDK request.
+    pub fn max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
     pub fn build(self) -> Result<Rtx5Client> {
+        if self.max_response_bytes == 0 {
+            return Err(Rtx5Error::InvalidInput(
+                "max_response_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.retry_policy.max_retries > 0 {
+            if self.retry_policy.max_delay.is_zero() {
+                return Err(Rtx5Error::InvalidInput(
+                    "retry max_delay must be greater than zero when retries are enabled".into(),
+                ));
+            }
+            if self.retry_policy.base_delay > self.retry_policy.max_delay {
+                return Err(Rtx5Error::InvalidInput(
+                    "retry base_delay must not exceed max_delay".into(),
+                ));
+            }
+        }
         let base_url = self.base_url.ok_or(Rtx5Error::MissingConfig("base_url"))?;
         let mut base_url = Url::parse(&base_url)?;
         base_url.set_query(None);
@@ -327,8 +661,100 @@ impl Rtx5ClientBuilder {
                 manager_password: self.manager_password,
                 server: self.server,
                 session: RwLock::new(None),
+                reauth_lock: Mutex::new(()),
+                retry_policy: self.retry_policy,
+                max_response_bytes: self.max_response_bytes,
             }),
         })
+    }
+}
+
+struct AttemptResponse {
+    status: StatusCode,
+    text: String,
+    retry_after: Option<String>,
+}
+
+impl AttemptResponse {
+    fn into_result(self) -> Result<Value> {
+        if !self.status.is_success() {
+            return Err(Rtx5Error::Api {
+                status: self.status,
+                body: self.text,
+            });
+        }
+        parse_response_text(&self.text)
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn parse_retry_after(value: String) -> Option<Duration> {
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let deadline = httpdate::parse_http_date(value.trim()).ok()?;
+    deadline.duration_since(SystemTime::now()).ok()
+}
+
+fn validate_request_path(path: &str) -> Result<()> {
+    if path.contains(['\\', '?', '#'])
+        || path.starts_with("//")
+        || Url::parse(path).is_ok()
+        || path.trim_start_matches('/').split('/').any(is_dot_segment)
+    {
+        return Err(Rtx5Error::InvalidInput(
+            "request path must be relative and remain beneath the configured base URL".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_dot_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut decoded_dots = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'.' {
+            decoded_dots += 1;
+            index += 1;
+        } else if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && hex_value(bytes[index + 1]) == Some(2)
+            && hex_value(bytes[index + 2]) == Some(14)
+        {
+            decoded_dots += 1;
+            index += 3;
+        } else {
+            return false;
+        }
+    }
+    matches!(decoded_dots, 1 | 2)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn zeroize_value(value: &mut Value) {
+    match value {
+        Value::String(value) => value.zeroize(),
+        Value::Array(values) => values.iter_mut().for_each(zeroize_value),
+        Value::Object(values) => values.values_mut().for_each(zeroize_value),
+        _ => {}
     }
 }
 
@@ -376,6 +802,25 @@ pub(crate) fn access_token_part(token: &str) -> &str {
         // Anything else (no pipe, >2 parts, or an empty half): leave untouched.
         _ => token,
     }
+}
+
+fn refresh_token_part(token: &str) -> Option<&str> {
+    let mut parts = token.split('|');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(access), Some(refresh), None) if !access.is_empty() && !refresh.is_empty() => {
+            Some(refresh)
+        }
+        _ => None,
+    }
+}
+
+fn token_ref_from_value(value: &Value) -> Option<&str> {
+    value
+        .get("access_token")
+        .or_else(|| value.get("token"))
+        .or_else(|| value.get("session_token"))
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_str)
 }
 
 /// Generate a unique, dependency-free idempotency key (time + monotonic counter).
@@ -458,6 +903,101 @@ pub(crate) fn parse_response_text(text: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::thread;
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        response.push_str("\r\n");
+        let mut bytes = response.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn spawn_server<F>(requests: usize, handler: F) -> String
+    where
+        F: Fn(String) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            let mut workers = Vec::new();
+            for stream in listener.incoming().take(requests) {
+                let mut stream = stream.unwrap();
+                let handler = Arc::clone(&handler);
+                workers.push(thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    let header_end = loop {
+                        let read = stream.read(&mut buffer).unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(position) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break position + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length: ")
+                                .or_else(|| line.strip_prefix("Content-Length: "))
+                        })
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < header_end + content_length {
+                        let read = stream.read(&mut buffer).unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let response = handler(String::from_utf8_lossy(&request).into_owned());
+                    stream.write_all(&response).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    async fn authenticated_client(base_url: &str, policy: RetryPolicy) -> Rtx5Client {
+        let client = Rtx5Client::builder()
+            .base_url(base_url)
+            .manager_login("manager")
+            .manager_password("password")
+            .server("server")
+            .retry_policy(policy)
+            .build()
+            .unwrap();
+        client
+            .save_session(Session {
+                token: "old-token".into(),
+                broker_id: None,
+                raw: json!({"access_token": "old-token"}),
+            })
+            .await;
+        client
+    }
 
     #[test]
     fn builds_url_with_query_params() {
@@ -476,6 +1016,461 @@ mod tests {
             url.as_str(),
             "https://broker.example.com/AccountCreate?id=token&Group=demo%2FSTD"
         );
+    }
+
+    #[test]
+    fn preserves_base_path_prefix_and_rejects_escapes() {
+        for (base, path, expected) in [
+            ("https://host", "/Accounts", "https://host/Accounts"),
+            ("https://host/", "/Accounts", "https://host/Accounts"),
+            (
+                "https://host/manager/api",
+                "/Accounts",
+                "https://host/manager/api/Accounts",
+            ),
+            (
+                "https://host/manager/api/",
+                "Accounts",
+                "https://host/manager/api/Accounts",
+            ),
+            (
+                "https://host/manager%20api",
+                "Accounts",
+                "https://host/manager%20api/Accounts",
+            ),
+        ] {
+            let client = Rtx5Client::new(base).unwrap();
+            assert_eq!(client.url_for(path, &[]).unwrap().as_str(), expected);
+        }
+
+        let client = Rtx5Client::new("https://host/prefix").unwrap();
+        for invalid in [
+            "https://evil.test/x",
+            "//evil.test/x",
+            "../x",
+            "a/./b",
+            "a/../b",
+            "%2e%2e/admin",
+            "%2E%2e/admin",
+            "a/%2e/b",
+            "a/.%2E/b",
+            "a\\b",
+            "a?x=1",
+            "a#fragment",
+        ] {
+            assert!(matches!(
+                client.url_for(invalid, &[]),
+                Err(Rtx5Error::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_transport_policy_and_response_cap() {
+        let invalid_policies = [
+            RetryPolicy {
+                max_retries: 1,
+                base_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            },
+            RetryPolicy {
+                max_retries: 1,
+                base_delay: Duration::from_secs(2),
+                max_delay: Duration::from_secs(1),
+            },
+        ];
+        for policy in invalid_policies {
+            assert!(matches!(
+                Rtx5Client::builder()
+                    .base_url("https://host")
+                    .retry_policy(policy)
+                    .build(),
+                Err(Rtx5Error::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            Rtx5Client::builder()
+                .base_url("https://host")
+                .max_response_bytes(0)
+                .build(),
+            Err(Rtx5Error::InvalidInput(_))
+        ));
+        assert!(
+            Rtx5Client::builder()
+                .base_url("https://host")
+                .retry_policy(RetryPolicy {
+                    max_retries: 0,
+                    base_delay: Duration::from_secs(2),
+                    max_delay: Duration::ZERO,
+                })
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_safe_reads_but_not_mutations() {
+        let safe_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&safe_count);
+        let base = spawn_server(3, move |request| {
+            if request.starts_with("GET /Accounts ") {
+                let attempt = count.fetch_add(1, AtomicOrdering::SeqCst);
+                if attempt < 2 {
+                    return http_response("503 Service Unavailable", &[], b"busy");
+                }
+            }
+            http_response("200 OK", &[], br#"{"ok":true}"#)
+        });
+        let client = authenticated_client(
+            &base,
+            RetryPolicy {
+                max_retries: 2,
+                base_delay: Duration::ZERO,
+                max_delay: Duration::from_millis(1),
+            },
+        )
+        .await;
+        assert_eq!(client.accounts().list().await.unwrap()["ok"], true);
+        assert_eq!(safe_count.load(AtomicOrdering::SeqCst), 3);
+
+        let mutation_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&mutation_count);
+        let base = spawn_server(1, move |_| {
+            count.fetch_add(1, AtomicOrdering::SeqCst);
+            http_response("503 Service Unavailable", &[], b"busy")
+        });
+        let client = authenticated_client(
+            &base,
+            RetryPolicy {
+                max_retries: 2,
+                base_delay: Duration::ZERO,
+                max_delay: Duration::from_millis(1),
+            },
+        )
+        .await;
+        assert!(matches!(
+            client
+                .get_with_session_idempotent("/Mutation", vec![], Some("same-key".into()))
+                .await,
+            Err(Rtx5Error::Api {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            })
+        ));
+        assert_eq!(mutation_count.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn group_delete_and_raw_get_never_replay() {
+        for status in ["503 Service Unavailable", "401 Unauthorized"] {
+            let group_count = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&group_count);
+            let base = spawn_server(1, move |request| {
+                assert!(request.starts_with("GET /GroupDelete?group=demo "));
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+                http_response(status, &[], b"failed")
+            });
+            let client = authenticated_client(&base, RetryPolicy::default()).await;
+            assert!(client.groups().delete("demo").await.is_err());
+            assert_eq!(group_count.load(AtomicOrdering::SeqCst), 1);
+
+            let raw_count = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&raw_count);
+            let base = spawn_server(1, move |request| {
+                assert!(request.starts_with("GET /custom-read "));
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+                http_response(status, &[], b"failed")
+            });
+            let client = authenticated_client(&base, RetryPolicy::default()).await;
+            assert!(client.raw().get("/custom-read", vec![]).await.is_err());
+            assert_eq!(raw_count.load(AtomicOrdering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_read_reauthenticates_once_and_replay_stops_at_second_401() {
+        let login_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&login_count);
+        let base = spawn_server(3, move |request| {
+            if request.starts_with("POST /api/v2/auth/login ") {
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+                return http_response("200 OK", &[], br#"{"access_token":"new-token"}"#);
+            }
+            if request.contains("authorization: Bearer new-token") {
+                http_response("200 OK", &[], br#"{"ok":true}"#)
+            } else {
+                http_response("401 Unauthorized", &[], b"expired")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        assert_eq!(client.accounts().list().await.unwrap()["ok"], true);
+        assert_eq!(login_count.load(AtomicOrdering::SeqCst), 1);
+
+        let base = spawn_server(3, |request| {
+            if request.starts_with("POST /api/v2/auth/login ") {
+                http_response("200 OK", &[], br#"{"access_token":"new-token"}"#)
+            } else {
+                http_response("401 Unauthorized", &[], b"still unauthorized")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        assert!(matches!(
+            client.accounts().list().await,
+            Err(Rtx5Error::Api {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn post_reauthentication_replay_is_exactly_one_attempt() {
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&read_count);
+        let base = spawn_server(3, move |request| {
+            if request.starts_with("POST /api/v2/auth/login ") {
+                return http_response("200 OK", &[], br#"{"access_token":"new-token"}"#);
+            }
+            count.fetch_add(1, AtomicOrdering::SeqCst);
+            if request.contains("authorization: Bearer new-token") {
+                http_response("503 Service Unavailable", &[], b"busy")
+            } else {
+                http_response("401 Unauthorized", &[], b"expired")
+            }
+        });
+        let client = authenticated_client(
+            &base,
+            RetryPolicy {
+                max_retries: 3,
+                base_delay: Duration::ZERO,
+                max_delay: Duration::from_millis(1),
+            },
+        )
+        .await;
+        assert!(matches!(
+            client.accounts().list().await,
+            Err(Rtx5Error::Api {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            })
+        ));
+        assert_eq!(read_count.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_401_reads_share_one_reauthentication() {
+        let login_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&login_count);
+        let base = spawn_server(5, move |request| {
+            if request.starts_with("POST /api/v2/auth/login ") {
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+                http_response("200 OK", &[], br#"{"access_token":"new-token"}"#)
+            } else if request.contains("authorization: Bearer new-token") {
+                http_response("200 OK", &[], br#"{"ok":true}"#)
+            } else {
+                http_response("401 Unauthorized", &[], b"expired")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        let accounts_a = client.accounts();
+        let accounts_b = client.accounts();
+        let (a, b) = tokio::join!(accounts_a.list(), accounts_b.list());
+        assert_eq!(a.unwrap()["ok"], true);
+        assert_eq!(b.unwrap()["ok"], true);
+        assert_eq!(login_count.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn response_body_cap_covers_declared_chunked_exact_and_errors() {
+        let declared = spawn_server(1, |_| {
+            http_response("200 OK", &[("Content-Length", "100")], b"short")
+        });
+        let client = Rtx5Client::builder()
+            .base_url(declared)
+            .max_response_bytes(5)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client
+                .request(Method::GET, "/x", vec![], None, None, HeaderMap::new())
+                .await,
+            Err(Rtx5Error::ResponseTooLarge {
+                content_length: Some(100),
+                ..
+            })
+        ));
+
+        let chunked = spawn_server(1, |_| {
+            http_response(
+                "200 OK",
+                &[("Transfer-Encoding", "chunked")],
+                b"3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+            )
+        });
+        let client = Rtx5Client::builder()
+            .base_url(chunked)
+            .max_response_bytes(5)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client
+                .request(Method::GET, "/x", vec![], None, None, HeaderMap::new())
+                .await,
+            Err(Rtx5Error::ResponseTooLarge {
+                content_length: None,
+                ..
+            })
+        ));
+
+        let exact = spawn_server(1, |_| http_response("200 OK", &[], b"abcde"));
+        let client = Rtx5Client::builder()
+            .base_url(exact)
+            .max_response_bytes(5)
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .request(Method::GET, "/x", vec![], None, None, HeaderMap::new())
+                .await
+                .unwrap()["token"],
+            "abcde"
+        );
+
+        let error = spawn_server(1, |_| {
+            http_response("500 Internal Server Error", &[], b"secret")
+        });
+        let client = Rtx5Client::builder()
+            .base_url(error)
+            .max_response_bytes(5)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client
+                .request(Method::GET, "/x", vec![], None, None, HeaderMap::new())
+                .await,
+            Err(Rtx5Error::ResponseTooLarge { .. })
+        ));
+
+        let invalid_utf8 = spawn_server(1, |_| http_response("200 OK", &[], &[0xff, 0xfe]));
+        let client = Rtx5Client::builder()
+            .base_url(invalid_utf8)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client
+                .request(Method::GET, "/x", vec![], None, None, HeaderMap::new())
+                .await,
+            Err(Rtx5Error::ResponseDecode)
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_session_even_when_request_fails() {
+        let base = spawn_server(1, |_| {
+            http_response("500 Internal Server Error", &[], b"failed")
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        assert!(client.disconnect().await.is_err());
+        assert!(client.session().await.is_none());
+    }
+
+    #[test]
+    fn session_accessors_debug_and_explicit_zeroize_are_secret_safe() {
+        let mut session = Session {
+            token: "access-secret|refresh-secret".into(),
+            broker_id: Some("broker".into()),
+            raw: json!({"refresh_token":"json-refresh", "nested":["raw-secret"]}),
+        };
+        assert_eq!(session.access_token(), "access-secret");
+        assert_eq!(session.refresh_token(), Some("json-refresh"));
+        let shown = format!("{session:?}");
+        for secret in [
+            "access-secret",
+            "refresh-secret",
+            "json-refresh",
+            "raw-secret",
+        ] {
+            assert!(!shown.contains(secret));
+        }
+        session.zeroize();
+        assert!(session.token.is_empty());
+        assert_eq!(session.raw["refresh_token"], "");
+        assert_eq!(session.raw["nested"][0], "");
+
+        let pipe = Session {
+            token: "a|b".into(),
+            broker_id: None,
+            raw: json!({}),
+        };
+        assert_eq!(pipe.refresh_token(), Some("b"));
+        let malformed = Session {
+            token: "a|b|c".into(),
+            broker_id: None,
+            raw: json!({}),
+        };
+        assert_eq!(malformed.access_token(), "a|b|c");
+        assert_eq!(malformed.refresh_token(), None);
+
+        let json_precedence = Session {
+            token: "fallback".into(),
+            broker_id: None,
+            raw: json!({
+                "access_token": "first",
+                "token": "second",
+                "session_token": "third",
+                "id": "fourth"
+            }),
+        };
+        assert_eq!(json_precedence.access_token(), "first");
+    }
+
+    #[test]
+    fn retry_after_supports_delta_date_and_past_fallback() {
+        assert_eq!(parse_retry_after("2".into()), Some(Duration::from_secs(2)));
+        let future = SystemTime::now() + Duration::from_secs(5);
+        assert!(parse_retry_after(httpdate::fmt_http_date(future)).is_some());
+        assert!(parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT".into()).is_none());
+        assert!(parse_retry_after("invalid".into()).is_none());
+    }
+
+    #[test]
+    fn retry_after_only_controls_429_delay() {
+        let client = Rtx5Client::builder()
+            .base_url("https://host")
+            .retry_policy(RetryPolicy {
+                max_retries: 1,
+                base_delay: Duration::from_millis(7),
+                max_delay: Duration::from_secs(30),
+            })
+            .build()
+            .unwrap();
+        let response = |status| AttemptResponse {
+            status,
+            text: String::new(),
+            retry_after: Some("20".into()),
+        };
+        assert_eq!(
+            client.retry_delay(&response(StatusCode::TOO_MANY_REQUESTS), 0),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            client.retry_delay(&response(StatusCode::SERVICE_UNAVAILABLE), 0),
+            Duration::from_millis(7)
+        );
+    }
+
+    #[test]
+    fn builder_owned_password_is_zeroizing_on_replacement_and_drop() {
+        let builder = Rtx5Client::builder().manager_password("first-secret");
+        let password: &Zeroizing<String> = builder.manager_password.as_ref().unwrap();
+        assert_eq!(password.as_str(), "first-secret");
+
+        // Assigning the second Zeroizing value drops (and therefore zeroizes) the
+        // first; dropping the builder applies the same guarantee to the second.
+        let builder = builder.manager_password("second-secret");
+        let password: &Zeroizing<String> = builder.manager_password.as_ref().unwrap();
+        assert_eq!(password.as_str(), "second-secret");
+        drop(builder);
     }
 
     #[test]

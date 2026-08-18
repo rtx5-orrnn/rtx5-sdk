@@ -8,8 +8,8 @@
 
 | Component | Responsibility | Evidence |
 |---|---|---|
-| `Rtx5Client` | Owns HTTP client, base URL, manager config, broker scope, and in-memory session. | `src/client.rs` |
-| `Rtx5ClientBuilder` | Builds clients from base URL, broker ID, manager login/password, server, and optional custom HTTP client. | `src/client.rs` |
+| `Rtx5Client` | Owns HTTP client, prefix-preserving base URL, manager config, broker scope, zeroizing stored session, reauthentication lock, retry policy, and response cap. | `src/client.rs` |
+| `Rtx5ClientBuilder` | Builds clients from base URL, broker ID, manager login/password, server, optional custom HTTP client, `RetryPolicy`, and `max_response_bytes`. | `src/client.rs` |
 | `AuthApi` | Connects to `/Connect` and `/api/v2/auth/login`, extracts session token, and saves session. | `src/modules.rs` |
 | `AccountsApi` | Creates accounts, create-and-deposit flows, account listing, and account details. | `src/modules.rs` |
 | `GroupsApi` | Lists, reads, creates, updates, and deletes groups. | `src/modules.rs` |
@@ -32,8 +32,10 @@
 | HTTP client | `reqwest` 0.12 with JSON and `rustls-tls` features | `Cargo.toml`, `Cargo.lock` |
 | Async runtime primitives | `tokio` sync primitives in the library; examples use `tokio` macros and multi-thread runtime | `Cargo.toml`, `src/client.rs`, `examples/*.rs` |
 | Serialization | `serde`, `serde_json` | `Cargo.toml`, `src/types.rs`, `src/client.rs` |
+| Exact base-10 values | `rust_decimal` exposed through `DecimalValue` | `Cargo.toml`, `src/types.rs` |
 | Error handling | `thiserror` | `Cargo.toml`, `src/error.rs` |
 | URL handling | `url` | `Cargo.toml`, `src/client.rs` |
+| Secret memory hygiene | `zeroize` for SDK-owned storage and explicit clearing of public secret-bearing values | `Cargo.toml`, `src/client.rs`, `src/types.rs` |
 | CI | GitHub Actions running `cargo fmt --check` and `cargo test --all` | `.github/workflows/ci.yml` |
 | Database | Not found in codebase |
 | Cache | Not found in codebase |
@@ -46,7 +48,9 @@ This repo does not define persistent database entities, migrations, ORM models, 
 
 | Model | Key fields | Purpose | Evidence |
 |---|---|---|---|
-| `Session` | `token`, `broker_id`, `raw` | Holds the current manager session token and raw auth response in memory. | `src/client.rs` |
+| `Session` | `token`, `broker_id`, `raw`; `access_token()` and optional `refresh_token()` accessors | Public auth result with redacted `Debug` and explicit `Zeroize`; internal storage keeps private zeroizing copies. | `src/client.rs` |
+| `RetryPolicy` | `max_retries`, `base_delay`, `max_delay` | Configures bounded retry behavior for classified safe reads. | `src/client.rs` |
+| `DecimalValue` | exact `rust_decimal::Decimal` | String-parsed/string-serialized base-10 request value that never converts through `f64`. | `src/types.rs` |
 | `ManagerLoginRequest` | `user`, `password`, `server`, `broker_id` | Authenticates a manager session. | `src/types.rs` |
 | `CreateAccountRequest` | `master_password`, `group`, optional identity/profile/account fields | Builds account creation query parameters for `/AccountCreate`. | `src/types.rs`, `src/modules.rs` |
 | `CreateAccountAndDepositRequest` | `account`, `amount` | Creates an account and deposits an initial amount. | `src/types.rs`, `src/modules.rs` |
@@ -54,6 +58,7 @@ This repo does not define persistent database entities, migrations, ORM models, 
 | `OrderCloseRequest` | `login`, `ticket`, optional `lots` | Closes an order. | `src/types.rs`, `src/modules.rs` |
 | `OrderModifyRequest` | `login`, `ticket`, optional price/SL/TP | Modifies an order. | `src/types.rs`, `src/modules.rs` |
 | `BalanceAdjustmentRequest` | `login`, `amount`, `action`, optional `comment` | Performs deposit, withdrawal, credit, correction, or bonus balance changes. | `src/types.rs`, `src/modules.rs` |
+| Exact request types | `CreateAccountExactRequest`, `CreateAccountAndDepositExactRequest`, `OrderSendExactRequest`, `OrderCloseExactRequest`, `OrderModifyExactRequest`, `BalanceAdjustmentExactRequest` | Parallel exact-decimal mutation inputs. Legacy `f64` types remain compatibility conveniences. | `src/types.rs`, `src/modules.rs` |
 | `TimeRangeRequest` | `from`, `to` | Supplies market-data ranges. | `src/types.rs`, `src/modules.rs` |
 | `LoginTimeRangeRequest` | `login`, `from`, `to` | Supplies report ranges for an account login. | `src/types.rs`, `src/modules.rs` |
 | `GroupTimeRangeRequest` | `group`, `from`, `to` | Supplies report ranges for a group. | `src/types.rs`, `src/modules.rs` |
@@ -61,7 +66,7 @@ This repo does not define persistent database entities, migrations, ORM models, 
 
 ## API design
 
-The SDK is a client for external RTX5 endpoints; these are not routes served by this repo. `get_with_session` and `post_json_with_session` authenticate session-backed calls with `Authorization: Bearer` only (sending only the access half of any `<access>|<refresh>` token); the deprecated `?id=<token>` query transport is no longer attached. State-changing calls add an `Idempotency-Key` header. Evidence: `src/client.rs`.
+The SDK is a client for external RTX5 endpoints; these are not routes served by this repo. Session-backed calls authenticate with `Authorization: Bearer` only (sending only the access half of any exact `<access>|<refresh>` token); the deprecated `?id=<token>` query transport is no longer attached. Account creation/create-and-deposit, order send/close/modify, finance mutations, and group create/update POST calls add an `Idempotency-Key` header; disconnect and group delete do not. The SDK does not assert server-side de-duplication. Legacy `f64` mutation methods format values to a bounded eight decimal places; parallel `_exact` methods emit `DecimalValue` directly. Evidence: `src/client.rs`, `src/modules.rs`.
 
 | SDK method | HTTP method | External path | Purpose | Auth required |
 |---|---:|---|---|---|
@@ -69,6 +74,7 @@ The SDK is a client for external RTX5 endpoints; these are not routes served by 
 | `auth().connect_manager_legacy(...)` *(deprecated)* | GET | `/Connect` | Legacy connect (password in query string) | Manager login, password, server; optional broker ID |
 | `client.disconnect()` | GET | `/Disconnect` | Disconnect current session | Manager session |
 | `accounts().create_trading_account(...)` | GET | `/AccountCreate` | Create trading account | Manager session |
+| `accounts().create_trading_account_exact(...)` | GET | `/AccountCreate` | Create account with exact decimal fields | Manager session |
 | `accounts().create_and_deposit(...)` | GET | `/AccountCreateAndDeposit` | Create account with deposit | Manager session |
 | `accounts().list()` | GET | `/Accounts` | List accounts | Manager session |
 | `accounts().details(login)` | GET | `/AccountDetails` | Read account details | Manager session |
@@ -85,12 +91,14 @@ The SDK is a client for external RTX5 endpoints; these are not routes served by 
 | `market_data().candles(symbol, range)` | GET | `/ChartRequest` | Read candle/chart data | Manager session |
 | `market_data().tick_history(symbol, range)` | GET | `/TickHistory` | Read tick history | Manager session |
 | `trading().send_order(...)` | GET | `/OrderSend` | Send order | Manager session |
+| `trading().send_order_exact(...)` | GET | `/OrderSend` | Send order with exact decimal values | Manager session |
 | `trading().close_order(...)` | GET | `/OrderClose` | Close order | Manager session |
 | `trading().modify_order(...)` | GET | `/OrderModify` | Modify order | Manager session |
 | `trading().positions(login)` | GET | `/Positions` | Read positions | Manager session |
 | `trading().orders(login)` | GET | `/Orders` | Read orders | Manager session |
 | `finance().deposit(...)` | GET | `/Deposit` | Deposit funds | Manager session |
 | `finance().adjust_balance(...)` | GET | `/BalanceAdjustment` | Deposit, withdraw, credit, correction, or bonus | Manager session |
+| `finance().adjust_balance_exact(...)` | GET | `/BalanceAdjustment` | Exact decimal balance adjustment | Manager session |
 | `reports().deal_history(...)` | GET | `/DealHistory` | Read deal history | Manager session |
 | `reports().daily_for_login(...)` | GET | `/DailyRequest` | Read daily report for login | Manager session |
 | `reports().daily_for_group(...)` | GET | `/DailyRequestByGroup` | Read daily report for group | Manager session |
@@ -105,7 +113,21 @@ The SDK is a client for external RTX5 endpoints; these are not routes served by 
 2. CRM backend calls `client.connect().await?`. Evidence: `src/client.rs`.
 3. SDK calls `AuthApi::login_v2`, validates that manager user, password, and server are non-empty, then `POST`s them as a JSON body to `/api/v2/auth/login` (the manager password is never placed in the URL). Evidence: `src/modules.rs`. The legacy `GET /Connect` path remains available via the deprecated `connect_manager_legacy`.
 4. SDK extracts a token from `access_token`, `token`, `session_token`, or `id` in the response. Evidence: `src/client.rs`.
-5. SDK saves `Session` in an in-memory `RwLock`. Evidence: `src/client.rs`.
+5. SDK derives a private, zeroizing `StoredSession` from the public login result and saves it in an in-memory `RwLock`; public session access returns a clone. Evidence: `src/client.rs`.
+6. Classified safe reads retry bounded transient failures. Their first `401` coordinates through one reauthentication lock, securely logs in again, and replays once. No refresh-token HTTP endpoint is invoked. Evidence: `src/client.rs`, `src/modules.rs`.
+
+### Request and response transport
+
+1. `url_for` appends the SDK request path beneath the configured base URL path;
+   it rejects paths that could escape that prefix.
+2. Only source-classified reads use the default `RetryPolicy` (two retries,
+   100 ms exponential base, 30 s ceiling) for connect/timeouts and statuses
+   `429`, `502`, `503`, and `504`. Mutations and raw calls are single-attempt.
+3. Every response body is read incrementally under an 8 MiB default cap,
+   including errors and auth/retry attempts. Invalid UTF-8 and oversized bodies
+   return dedicated redacted errors.
+4. Accepted responses remain opaque `serde_json::Value`; typed response DTOs
+   are intentionally deferred until authoritative schemas or fixtures exist.
 
 ### Account approval and creation
 
@@ -159,4 +181,23 @@ Not found in codebase for runtime observability. There is no logging implementat
 
 ## Security overview
 
-The SDK authenticates to RTX5 using manager credentials and stores the resulting session token in memory. Session-backed calls attach the token as both an `id` query parameter and bearer token. Existing docs require credentials and tokens to stay server-side, recommend TLS, and recommend scoped manager permissions and audit logging in the consuming CRM backend. The repo does not implement CRM user authentication, RBAC, credential encryption at rest, CORS, rate limiting, or security headers because it is not an HTTP server. Evidence: `src/client.rs`, `src/modules.rs`, `docs/SECURITY.md`.
+The SDK authenticates to RTX5 using manager credentials and stores resulting
+session material in private, best-effort zeroizing memory. Session-backed calls
+attach only an `Authorization: Bearer` credential. Manual `Debug` output redacts
+manager/trader passwords, sessions, auth payloads, and API response bodies.
+Public secret-bearing values can be explicitly zeroized, but allocator,
+serializer, HTTP-buffer, and caller-clone erasure is not guaranteed. Existing
+docs require credentials/tokens to stay server-side, TLS, scoped manager
+permissions, and CRM-owned audit logging. The crate does not implement CRM user
+authentication, RBAC, encrypted storage, CORS, a request-rate governor, or
+security headers because it is not an HTTP server. Evidence: `src/client.rs`,
+`src/types.rs`, `src/error.rs`, `src/modules.rs`, `docs/SECURITY.md`.
+
+## Explicitly deferred architecture
+
+The crate does not implement WebSocket streaming or a guarantee that polling
+recovers every tick. It does not define typed RTX5 response DTOs, a refresh-token
+HTTP operation, password-change/disable/resume wrappers, or other unconfirmed
+lifecycle endpoints. It also does not implement an AUJ adapter or prove any
+broker is live or production-ready. Those require authoritative upstream
+contracts, consuming-application code, credentials, and separate live tests.

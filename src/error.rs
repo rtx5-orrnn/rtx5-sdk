@@ -1,14 +1,15 @@
+use std::fmt;
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Rtx5Error>;
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum Rtx5Error {
     #[error("invalid base url: {0}")]
     InvalidBaseUrl(#[from] url::ParseError),
 
     #[error("http transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(#[source] reqwest::Error),
 
     /// A non-2xx response from the broker backend.
     ///
@@ -22,6 +23,15 @@ pub enum Rtx5Error {
         status: reqwest::StatusCode,
         body: String,
     },
+
+    #[error("response body exceeds configured limit of {limit} bytes")]
+    ResponseTooLarge {
+        limit: usize,
+        content_length: Option<u64>,
+    },
+
+    #[error("response body is not valid UTF-8")]
+    ResponseDecode,
 
     #[error("manager session is not connected; call connect() first")]
     NotConnected,
@@ -40,6 +50,43 @@ pub enum Rtx5Error {
          allow_insecure_http(true) to opt in (only safe on loopback/VPN)"
     )]
     InsecureBaseUrl(String),
+}
+
+impl From<reqwest::Error> for Rtx5Error {
+    fn from(error: reqwest::Error) -> Self {
+        // Reqwest attaches the full request URL to transport errors. Legacy RTX5
+        // endpoints can carry passwords in their query string, so discard the URL
+        // while preserving the underlying error and its classifiers/source chain.
+        Self::Transport(error.without_url())
+    }
+}
+
+impl fmt::Debug for Rtx5Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBaseUrl(error) => f.debug_tuple("InvalidBaseUrl").field(error).finish(),
+            Self::Transport(error) => f.debug_tuple("Transport").field(error).finish(),
+            Self::Api { status, body } => f
+                .debug_struct("Api")
+                .field("status", status)
+                .field("body", &format_args!("<redacted: {} bytes>", body.len()))
+                .finish(),
+            Self::ResponseTooLarge {
+                limit,
+                content_length,
+            } => f
+                .debug_struct("ResponseTooLarge")
+                .field("limit", limit)
+                .field("content_length", content_length)
+                .finish(),
+            Self::ResponseDecode => f.write_str("ResponseDecode"),
+            Self::NotConnected => f.write_str("NotConnected"),
+            Self::MissingConfig(name) => f.debug_tuple("MissingConfig").field(name).finish(),
+            Self::MissingToken => f.write_str("MissingToken"),
+            Self::InvalidInput(message) => f.debug_tuple("InvalidInput").field(message).finish(),
+            Self::InsecureBaseUrl(url) => f.debug_tuple("InsecureBaseUrl").field(url).finish(),
+        }
+    }
 }
 
 impl Rtx5Error {
@@ -83,6 +130,7 @@ mod tests {
         assert!(shown.contains("redacted"), "must signal redaction: {shown}");
         // The body is still reachable programmatically for callers that need it.
         assert_eq!(err.api_body(), Some(secret));
+        assert!(!format!("{err:?}").contains(secret));
     }
 
     // deploy-sdk-17: api_body is None for non-Api variants.
