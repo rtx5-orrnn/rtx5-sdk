@@ -57,12 +57,14 @@ async fn main() -> rtx5_sdk::Result<()> {
 | Module | Purpose |
 |---|---|
 | `auth` | Manager connect/login and session storage |
-| `accounts` | Account creation, list, and account details |
+| `accounts` | Account creation, typed account details, and batch details |
+| `account_controls` | Restriction set/get/clear |
+| `users` | Secure master/investor password changes |
 | `finance` | Deposit, withdrawal, credit, correction, bonus |
 | `groups` | List, get, create, update, delete trading groups |
 | `symbols` | Symbol lists, group symbols, symbol details |
 | `market_data` | Last tick, candles, tick history |
-| `trading` | Send, close, modify orders; read positions/orders |
+| `trading` | Typed position/opened-order/batch reads; unsafe mutations are blocked |
 | `reports` | Deal history and daily reports |
 | `raw` | Low-level fallback for endpoints not yet wrapped |
 
@@ -78,14 +80,15 @@ async fn main() -> rtx5_sdk::Result<()> {
 ```text
 Broker CRM backend
   -> RTX5 Manager SDK
-    -> POST /api/v2/auth/login with RTX5 manager credentials (password in body, never in the URL)
+    -> POST /Connect with RTX5 manager credentials (password in body, never in the URL)
       -> manager token/session
         -> broker-scoped manager APIs (Authorization: Bearer)
 ```
 
-`connect()` defaults to the secure body-based login; the legacy `GET /Connect`
-transport (password in the query string) is available only via the deprecated
-`connect_manager_legacy`. The CRM frontend must never receive the manager
+`connect()` uses secure body-based `POST /Connect`; legacy `GET /Connect`
+(password in the query string) is available only through the deprecated
+`connect_manager_legacy` when the `insecure-legacy-connect` feature is enabled.
+The CRM frontend must never receive the manager
 password. Store credentials only in the CRM backend or a secret manager.
 
 ## Example Commands
@@ -107,7 +110,7 @@ cargo run --example create_account
 ## Transport hardening in 0.2.0
 
 - Classified safe reads retry connect failures, timeouts, and HTTP `429`, `502`, `503`, and `504`. The default `RetryPolicy` allows two retries with a 100 ms exponential base delay and a 30 s ceiling. Set `max_retries` to `0` to disable them. Mutations, authentication, disconnect, and `RawApi` calls are never automatically retried.
-- A safe read that receives `401` performs at most one coordinated re-login through `POST /api/v2/auth/login`, then replays the read once. This is reauthentication, not a refresh-token HTTP flow; the SDK has no confirmed refresh endpoint.
+- A safe read that receives `401` performs one single-flight `POST /api/v1/manager/auth/refresh`, atomically rotates the access/refresh pair, then replays the read once. `auth().refresh()` exposes the same operation explicitly. An unusable or rejected refresh clears the stale session; manager credentials are not silently replayed.
 - Every response body is streamed through an 8 MiB default limit, configurable with `Rtx5ClientBuilder::max_response_bytes`. Oversized and invalid UTF-8 responses return dedicated errors.
 - Request paths are appended below the configured base URL path. For example, base `https://host/manager/api` plus `/Accounts` becomes `https://host/manager/api/Accounts`. Absolute paths that could escape the prefix, dot segments, query/fragment text, and backslashes are rejected.
 - `Debug` output redacts manager/trader passwords, session material, and API response bodies. SDK-owned manager/session secrets use best-effort zeroization. Callers can invoke `zeroize::Zeroize` on public secret-bearing requests and `Session`; this is memory hygiene, not a guarantee that all allocator, serializer, HTTP, or cloned copies are erased.
@@ -136,7 +139,7 @@ fn main() -> rtx5_sdk::Result<()> {
 Existing `f64` request types and methods remain available as compatibility conveniences and retain their bounded eight-decimal formatting. For values that must preserve an exact base-10 wire representation, parse `DecimalValue` from a string and use the parallel exact request DTOs and `_exact` methods.
 
 ```rust
-use rtx5_sdk::{DecimalValue, OrderSendExactRequest, Rtx5Client};
+use rtx5_sdk::{DecimalValue, Rtx5Client};
 
 #[tokio::main]
 async fn main() -> rtx5_sdk::Result<()> {
@@ -149,27 +152,37 @@ async fn main() -> rtx5_sdk::Result<()> {
         .build()?;
 
     client.connect().await?;
-    client.trading().send_order_exact(OrderSendExactRequest {
-        login: 10001,
-        symbol: "EURUSD".into(),
-        operation: "buy".into(),
-        lots: "0.30000000000000004".parse::<DecimalValue>()?,
-        price: None,
-        stop_loss: None,
-        take_profit: None,
-    }).await?;
+    let result = client.finance().deposit_exact_with_idempotency_key(
+        10001,
+        "0.30000000000000004".parse::<DecimalValue>()?,
+        Some("approved funding".into()),
+        Some("crm-deposit-10001-0001".into()),
+    ).await?;
+    println!("idempotency={:?}", result.idempotency_status);
 
     Ok(())
 }
 ```
 
-Exact variants exist for account creation/create-and-deposit, order send/close/modify, deposit, balance adjustment, and withdrawal. Their keyed mutation variants use the corresponding `_exact_with_idempotency_key` names.
+Exact request variants remain available for source compatibility. Account
+creation uses secure POST but has no server idempotency claim. Secure finance
+supports exact deposit, balance adjustment, withdrawal, and transfer operations;
+reuse a stable key only for an identical logical operation and payload.
+Create-and-deposit and order send/close/modify currently return
+`UnsupportedSecureTransport` without network I/O because no secure manager POST
+contract was verified for them.
 
 ## Current boundaries
 
-- Login defaults to secure `POST /api/v2/auth/login`; deprecated `connect_manager_legacy` still exposes the legacy `GET /Connect` transport for unmigrated backends.
+- Login uses secure `POST /Connect`; deprecated, feature-gated `connect_manager_legacy` retains `GET /Connect` only for unmigrated backends.
 - Session authentication uses `Authorization: Bearer`; the deprecated `?id=<token>` query transport is not attached.
-- Account creation/create-and-deposit, order send/close/modify, deposit/balance-adjustment/withdrawal, and group create/update POST methods attach an `Idempotency-Key`; keyed account, trading, and finance variants let callers supply a stable value. Disconnect and group delete do not attach this header. This SDK does not prove or guarantee that an RTX5 server enforces de-duplication.
-- Responses remain opaque `serde_json::Value`; authoritative typed response DTOs are deferred until schemas or fixtures are supplied.
-- WebSocket streaming, password-change/disable/resume wrappers, and other unconfirmed lifecycle endpoints are not implemented. `RawApi` remains an explicit, non-retried escape hatch.
+- Account creation is `POST /AccountCreate`, is never automatically replayed, and carries no server idempotency claim. Finance POST routes carry the same stable key in the JSON body and header and may replay only with the identical key/payload. This is not a universal idempotency guarantee.
+- Typed reads include account details, positions, opened orders, deals, last ticks, candles, and daily reports. Batch account, position, and deal reads are implemented. Unverified response surfaces remain `serde_json::Value`.
+- Account restriction set/get/clear and secure master/investor password change are implemented. Account disable or halt/resume is not advertised because no independent read-back contract was verified.
+- WebSocket tick/position/deal/account streams are `blocked-contract`: the server currently requires query-token authentication and lacks an authoritative exhaustive event/sequence contract. No gap-free or reconnect-authority guarantee is made.
+- `DecimalValue` preserves the lexical decimal delivered to the SDK, but cannot recover precision already lost through upstream Go `float64` serialization.
 - This release does not establish AUJ integration, every-tick recovery, live broker compatibility, or production readiness. Those require the consuming application, authoritative contracts, credentials, and live verification outside this repository.
+
+The detailed implemented/blocked matrix is in
+[API coverage](docs/API_COVERAGE.md). `RawApi` remains an explicit, non-retried
+escape hatch for caller-owned contracts.

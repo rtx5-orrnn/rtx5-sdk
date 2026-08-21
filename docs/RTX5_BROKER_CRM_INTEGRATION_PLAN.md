@@ -241,21 +241,10 @@ crm_rtx5_sync_logs
 
 CRM trading operations should be disabled by default unless the broker explicitly enables dealer/admin trading from CRM.
 
-Example:
-
-```rust
-use rtx5_sdk::OrderSendRequest;
-
-let order = client.trading().send_order(OrderSendRequest {
-    login: 200009,
-    symbol: "EURUSD".to_string(),
-    operation: "BUY".to_string(),
-    lots: 0.10,
-    price: None,
-    stop_loss: Some(0.0),
-    take_profit: Some(0.0),
-}).await?;
-```
+SDK 0.2.0 does not send manager order mutations. `send_order`, `close_order`,
+and `modify_order` are source-compatible placeholders that return
+`UnsupportedSecureTransport` without network I/O until secure manager POST
+contracts are authoritative. Do not use `RawApi` to bypass this boundary.
 
 Required controls:
 
@@ -374,8 +363,8 @@ Use semantic versioning:
 
 ```text
 v0.1.x - historical first integration and compatibility work
-v0.2.x - transport hardening and exact-decimal request support; responses remain opaque
-future (uncommitted) - typed response models only after authoritative schemas or fixtures exist
+v0.2.x - secure transport, refresh, lifecycle controls, typed core reads, and exact decimals
+future (uncommitted) - contract-backed WebSocket streams and secure manager order mutations
 v1.0.0 - stable broker-facing SDK contract after contract and live validation
 ```
 

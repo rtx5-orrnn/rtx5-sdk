@@ -1,19 +1,14 @@
 use crate::error::{Result, Rtx5Error};
-use crate::types::ManagerLoginRequest;
+use crate::types::{IdempotencyStatus, IdempotentResponse, ManagerLoginRequest};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client as HttpClient, Method, StatusCode};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
-
-/// Monotonic counter mixed into generated idempotency keys so two keys minted in
-/// the same nanosecond still differ.
-static IDEMPOTENCY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default overall request timeout for the built-in client. A hung backend must
 /// not block the caller indefinitely (deploy-sdk-16).
@@ -21,6 +16,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default TCP/TLS connect timeout for the built-in client (deploy-sdk-16).
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_LOGIN_EXPIRY_HINT: Duration = Duration::from_secs(3600);
 
 /// Bounded retry settings for operations explicitly classified as safe reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +52,8 @@ pub(crate) struct Inner {
     pub(crate) reauth_lock: Mutex<()>,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) max_response_bytes: usize,
+    pub(crate) login_expiry_hint: Duration,
+    pub(crate) session_expires_in: RwLock<Option<Duration>>,
 }
 
 #[derive(Clone)]
@@ -81,6 +79,7 @@ pub struct Rtx5ClientBuilder {
     allow_insecure_http: bool,
     retry_policy: RetryPolicy,
     max_response_bytes: usize,
+    login_expiry_hint: Duration,
 }
 
 impl Default for Rtx5ClientBuilder {
@@ -95,6 +94,7 @@ impl Default for Rtx5ClientBuilder {
             allow_insecure_http: false,
             retry_policy: RetryPolicy::default(),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            login_expiry_hint: DEFAULT_LOGIN_EXPIRY_HINT,
         }
     }
 }
@@ -167,6 +167,7 @@ impl fmt::Debug for Rtx5ClientBuilder {
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("retry_policy", &self.retry_policy)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("login_expiry_hint", &self.login_expiry_hint)
             .finish()
     }
 }
@@ -186,10 +187,8 @@ impl Rtx5Client {
 
     /// Establish a manager session.
     ///
-    /// Defaults to the secure body-based login (`POST /api/v2/auth/login`) so the
-    /// manager password is never placed in a URL/query string. The legacy
-    /// `GET /Connect` transport is still reachable via
-    /// [`crate::AuthApi::connect_manager_legacy`] for backends that have not migrated.
+    /// Defaults to the canonical secure body-based login (`POST /Connect`) so the
+    /// manager password is never placed in a URL/query string.
     pub async fn connect(&self) -> Result<Session> {
         self.auth().login_v2(self.manager_login_request()?).await
     }
@@ -224,7 +223,7 @@ impl Rtx5Client {
         let token = self.bearer_token().await?;
         // Clear SDK-owned session material before any network result is returned.
         // Dropping StoredSession zeroizes its token and raw string values.
-        self.inner.session.write().await.take();
+        self.clear_session().await;
         self.request(
             Method::GET,
             "/Disconnect",
@@ -252,12 +251,24 @@ impl Rtx5Client {
             .ok_or(Rtx5Error::NotConnected)
     }
 
+    /// Latest server TTL for the access token, or the configured login hint.
+    /// This is advisory only; an HTTP 401 remains authoritative.
+    pub async fn session_expires_in(&self) -> Option<Duration> {
+        *self.inner.session_expires_in.read().await
+    }
+
     pub(crate) async fn save_session(&self, session: Session) {
         *self.inner.session.write().await = Some(StoredSession {
             token: Zeroizing::new(session.token.clone()),
             broker_id: session.broker_id.clone(),
             raw: session.raw.clone(),
         });
+        *self.inner.session_expires_in.write().await = Some(self.inner.login_expiry_hint);
+    }
+
+    async fn clear_session(&self) {
+        self.inner.session.write().await.take();
+        self.inner.session_expires_in.write().await.take();
     }
 
     pub(crate) async fn get_with_session(
@@ -299,32 +310,44 @@ impl Rtx5Client {
         .await
     }
 
-    /// State-changing GET helper: same as [`get_with_session`] but attaches an
-    /// `Idempotency-Key` header. Reusing a caller-supplied key reuses the header;
-    /// backend de-duplication semantics are unverified.
-    pub(crate) async fn get_with_session_idempotent(
-        &self,
-        path: &str,
-        query: Vec<(&str, String)>,
-        idempotency_key: Option<String>,
-    ) -> Result<Value> {
-        // Validate/build the idempotency header before doing any I/O so a
-        // malformed caller-supplied key (e.g. empty/whitespace) is rejected without
-        // a network round-trip.
-        let headers = idempotency_headers(idempotency_key)?;
-        let token = self.bearer_token().await?;
-        self.request(Method::GET, path, query, None, Some(token), headers)
-            .await
-    }
-
     pub(crate) async fn post_json_with_session(
         &self,
         path: &str,
         query: Vec<(&str, String)>,
         body: Value,
     ) -> Result<Value> {
-        self.post_json_with_session_idempotent(path, query, body, None)
-            .await
+        let token = self.bearer_token().await?;
+        self.request(
+            Method::POST,
+            path,
+            query,
+            Some(body),
+            Some(token),
+            HeaderMap::new(),
+        )
+        .await
+    }
+
+    /// Authenticated no-replay POST for a body containing secrets. The in-memory
+    /// JSON strings are zeroized immediately after the request completes.
+    pub(crate) async fn post_json_with_session_secret(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let mut body = Some(body);
+        let result = async {
+            let token = self.bearer_token().await?;
+            let url = self.url_for(path, &[])?;
+            self.request_attempt(&Method::POST, &url, &body, Some(&token), &HeaderMap::new())
+                .await
+                .and_then(AttemptResponse::into_result)
+        }
+        .await;
+        if let Some(body) = &mut body {
+            zeroize_value(body);
+        }
+        result
     }
 
     pub(crate) async fn post_json_with_session_idempotent(
@@ -333,12 +356,12 @@ impl Rtx5Client {
         query: Vec<(&str, String)>,
         body: Value,
         idempotency_key: Option<String>,
-    ) -> Result<Value> {
+    ) -> Result<IdempotentResponse> {
         // Validate/build the idempotency header before doing any I/O (see the GET
         // variant): a malformed key is rejected without a network round-trip.
         let headers = idempotency_headers(idempotency_key)?;
         let token = self.bearer_token().await?;
-        self.request(Method::POST, path, query, Some(body), Some(token), headers)
+        self.request_replay_after_refresh(Method::POST, path, query, Some(body), token, headers)
             .await
     }
 
@@ -393,7 +416,7 @@ impl Rtx5Client {
         }
 
         let failed_token = failed_token.ok_or(Rtx5Error::NotConnected)?;
-        self.reauthenticate_if_stale(&failed_token).await?;
+        self.refresh_if_stale(&failed_token).await?;
         let fresh_token = self.bearer_token().await?;
         self.request_attempt(&method, &url, &body, Some(&fresh_token), &headers)
             .await?
@@ -446,10 +469,10 @@ impl Rtx5Client {
     }
 
     fn retry_delay(&self, response: &AttemptResponse, retry_number: u32) -> Duration {
-        if response.status == StatusCode::TOO_MANY_REQUESTS {
-            if let Some(delay) = response.retry_after.clone().and_then(parse_retry_after) {
-                return delay.min(self.inner.retry_policy.max_delay);
-            }
+        if response.status == StatusCode::TOO_MANY_REQUESTS
+            && let Some(delay) = response.retry_after.clone().and_then(parse_retry_after)
+        {
+            return delay.min(self.inner.retry_policy.max_delay);
         }
         self.exponential_delay(retry_number)
     }
@@ -488,6 +511,15 @@ impl Rtx5Client {
             .get(RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
+        let idempotency_status = response
+            .headers()
+            .get("x-idempotency-status")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| match value {
+                "new" => Some(IdempotencyStatus::New),
+                "replayed" => Some(IdempotencyStatus::Replayed),
+                _ => None,
+            });
         let mut bytes = Vec::with_capacity(
             content_length
                 .unwrap_or(0)
@@ -507,17 +539,121 @@ impl Rtx5Client {
             status,
             text,
             retry_after,
+            idempotency_status,
         })
     }
 
-    async fn reauthenticate_if_stale(&self, failed_token: &str) -> Result<()> {
+    async fn refresh_if_stale(&self, failed_token: &str) -> Result<()> {
         let _guard = self.inner.reauth_lock.lock().await;
         let current_token = self.bearer_token().await?;
         if current_token != failed_token {
             return Ok(());
         }
-        let request = self.manager_login_request()?;
-        self.auth().login_v2(request).await.map(|_| ())
+        let refresh_token = self
+            .session()
+            .await
+            .and_then(|session| session.refresh_token().map(ToOwned::to_owned));
+        let Some(refresh_token) = refresh_token.filter(|token| {
+            !token.trim().is_empty()
+                && token.len() <= MAX_OPAQUE_TOKEN_LEN
+                && !token.chars().any(char::is_whitespace)
+        }) else {
+            self.clear_session().await;
+            return Err(Rtx5Error::AuthenticationExpired);
+        };
+        let url = self.url_for("/api/v1/manager/auth/refresh", &[])?;
+        let response = self
+            .request_attempt(
+                &Method::POST,
+                &url,
+                &Some(json!({ "refresh_token": refresh_token })),
+                None,
+                &HeaderMap::new(),
+            )
+            .await?;
+        if response.status == StatusCode::UNAUTHORIZED {
+            self.clear_session().await;
+            return Err(Rtx5Error::AuthenticationExpired);
+        }
+        let raw = response.into_result()?;
+        let pair = raw
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .zip(
+                raw.get("refresh_token")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty()),
+            );
+        let Some((access, refresh)) = pair else {
+            // A successful refresh consumes the presented refresh token. A
+            // malformed success cannot safely retain the old credential pair.
+            self.clear_session().await;
+            return Err(Rtx5Error::MissingToken);
+        };
+        let (access, refresh) = (access.to_owned(), refresh.to_owned());
+        let expires_in = raw
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .map(Duration::from_secs);
+        let mut session_guard = self.inner.session.write().await;
+        let broker_id = session_guard
+            .as_ref()
+            .and_then(|session| session.broker_id.clone());
+        let mut preserved_raw = session_guard
+            .as_ref()
+            .map(|session| session.raw.clone())
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        if !preserved_raw.is_object() {
+            preserved_raw = Value::Object(Map::new());
+        }
+        let object = preserved_raw.as_object_mut().expect("value is an object");
+        object.insert("token".into(), Value::String(access.clone()));
+        object.insert("access_token".into(), Value::String(access.clone()));
+        object.insert("refresh_token".into(), Value::String(refresh.clone()));
+        if let Some(value) = raw.get("expires_in") {
+            object.insert("expires_in".into(), value.clone());
+        }
+        if let Some(value) = raw.get("token_type") {
+            object.insert("token_type".into(), value.clone());
+        }
+        *session_guard = Some(StoredSession {
+            token: Zeroizing::new(access.clone()),
+            broker_id,
+            raw: preserved_raw,
+        });
+        drop(session_guard);
+        *self.inner.session_expires_in.write().await = expires_in;
+        Ok(())
+    }
+
+    pub(crate) async fn refresh_current_session(&self) -> Result<Session> {
+        let current = self.bearer_token().await?;
+        self.refresh_if_stale(&current).await?;
+        self.session().await.ok_or(Rtx5Error::AuthenticationExpired)
+    }
+
+    async fn request_replay_after_refresh(
+        &self,
+        method: Method,
+        path: &str,
+        query: Vec<(&str, String)>,
+        body: Option<Value>,
+        failed_token: String,
+        headers: HeaderMap,
+    ) -> Result<IdempotentResponse> {
+        let url = self.url_for(path, &query)?;
+        let first = self
+            .request_attempt(&method, &url, &body, Some(&failed_token), &headers)
+            .await?;
+        if first.status != StatusCode::UNAUTHORIZED {
+            return first.into_idempotent_result();
+        }
+        self.refresh_if_stale(&failed_token).await?;
+        let fresh_token = self.bearer_token().await?;
+        self.request_attempt(&method, &url, &body, Some(&fresh_token), &headers)
+            .await?
+            .into_idempotent_result()
     }
 
     pub(crate) fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<Url> {
@@ -611,10 +747,22 @@ impl Rtx5ClientBuilder {
         self
     }
 
+    /// Configure the advisory TTL used when login omits `expires_in`.
+    /// This does not schedule proactive refresh; HTTP 401 stays authoritative.
+    pub fn login_expiry_hint(mut self, hint: Duration) -> Self {
+        self.login_expiry_hint = hint;
+        self
+    }
+
     pub fn build(self) -> Result<Rtx5Client> {
         if self.max_response_bytes == 0 {
             return Err(Rtx5Error::InvalidInput(
                 "max_response_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.login_expiry_hint.is_zero() {
+            return Err(Rtx5Error::InvalidInput(
+                "login_expiry_hint must be greater than zero".into(),
             ));
         }
         if self.retry_policy.max_retries > 0 {
@@ -664,6 +812,8 @@ impl Rtx5ClientBuilder {
                 reauth_lock: Mutex::new(()),
                 retry_policy: self.retry_policy,
                 max_response_bytes: self.max_response_bytes,
+                login_expiry_hint: self.login_expiry_hint,
+                session_expires_in: RwLock::new(None),
             }),
         })
     }
@@ -673,6 +823,7 @@ struct AttemptResponse {
     status: StatusCode,
     text: String,
     retry_after: Option<String>,
+    idempotency_status: Option<IdempotencyStatus>,
 }
 
 impl AttemptResponse {
@@ -684,6 +835,14 @@ impl AttemptResponse {
             });
         }
         parse_response_text(&self.text)
+    }
+
+    fn into_idempotent_result(self) -> Result<IdempotentResponse> {
+        let idempotency_status = self.idempotency_status;
+        Ok(IdempotentResponse {
+            body: self.into_result()?,
+            idempotency_status,
+        })
     }
 }
 
@@ -823,25 +982,37 @@ fn token_ref_from_value(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Generate a unique, dependency-free idempotency key (time + monotonic counter).
-pub(crate) fn gen_idempotency_key() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = IDEMPOTENCY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("rtx5-{nanos:032x}-{seq:016x}")
+/// Generate a cryptographically random idempotency key.
+pub(crate) fn gen_idempotency_key() -> Result<String> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|_| {
+        Rtx5Error::InvalidInput("operating-system randomness is unavailable".into())
+    })?;
+    let mut key = String::from("rtx5-");
+    for byte in random {
+        use std::fmt::Write as _;
+        let _ = write!(key, "{byte:02x}");
+    }
+    Ok(key)
+}
+
+pub(crate) fn normalize_idempotency_key(idempotency_key: Option<String>) -> Result<String> {
+    let key = match idempotency_key {
+        Some(key) => key,
+        None => gen_idempotency_key()?,
+    };
+    if !(8..=128).contains(&key.len()) || key.trim().len() != key.len() {
+        return Err(Rtx5Error::InvalidInput(
+            "idempotency key must be 8-128 non-whitespace characters".into(),
+        ));
+    }
+    Ok(key)
 }
 
 /// Build the header map for a state-changing call, defaulting the idempotency key
 /// when the caller did not supply one.
 fn idempotency_headers(idempotency_key: Option<String>) -> Result<HeaderMap> {
-    let key = idempotency_key.unwrap_or_else(gen_idempotency_key);
-    if key.trim().is_empty() {
-        return Err(Rtx5Error::InvalidInput(
-            "idempotency key must not be empty".into(),
-        ));
-    }
+    let key = normalize_idempotency_key(idempotency_key)?;
     let value = HeaderValue::from_str(&key)
         .map_err(|_| Rtx5Error::InvalidInput("idempotency key contains invalid bytes".into()))?;
     let mut headers = HeaderMap::new();
@@ -905,6 +1076,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::thread;
 
@@ -993,7 +1165,7 @@ mod tests {
             .save_session(Session {
                 token: "old-token".into(),
                 broker_id: None,
-                raw: json!({"access_token": "old-token"}),
+                raw: json!({"access_token": "old-token", "refresh_token": "old-refresh"}),
             })
             .await;
         client
@@ -1150,7 +1322,14 @@ mod tests {
         .await;
         assert!(matches!(
             client
-                .get_with_session_idempotent("/Mutation", vec![], Some("same-key".into()))
+                .request(
+                    Method::GET,
+                    "/Mutation",
+                    vec![],
+                    None,
+                    Some("old-token".into()),
+                    idempotency_headers(Some("same-key".into())).unwrap(),
+                )
                 .await,
             Err(Rtx5Error::Api {
                 status: StatusCode::SERVICE_UNAVAILABLE,
@@ -1189,12 +1368,17 @@ mod tests {
 
     #[tokio::test]
     async fn safe_read_reauthenticates_once_and_replay_stops_at_second_401() {
-        let login_count = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&login_count);
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&refresh_count);
         let base = spawn_server(3, move |request| {
-            if request.starts_with("POST /api/v2/auth/login ") {
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
                 count.fetch_add(1, AtomicOrdering::SeqCst);
-                return http_response("200 OK", &[], br#"{"access_token":"new-token"}"#);
+                assert!(request.contains(r#"{"refresh_token":"old-refresh"}"#));
+                return http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600,"token_type":"Bearer"}"#,
+                );
             }
             if request.contains("authorization: Bearer new-token") {
                 http_response("200 OK", &[], br#"{"ok":true}"#)
@@ -1204,11 +1388,15 @@ mod tests {
         });
         let client = authenticated_client(&base, RetryPolicy::default()).await;
         assert_eq!(client.accounts().list().await.unwrap()["ok"], true);
-        assert_eq!(login_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(refresh_count.load(AtomicOrdering::SeqCst), 1);
 
         let base = spawn_server(3, |request| {
-            if request.starts_with("POST /api/v2/auth/login ") {
-                http_response("200 OK", &[], br#"{"access_token":"new-token"}"#)
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
+                http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh"}"#,
+                )
             } else {
                 http_response("401 Unauthorized", &[], b"still unauthorized")
             }
@@ -1228,8 +1416,12 @@ mod tests {
         let read_count = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&read_count);
         let base = spawn_server(3, move |request| {
-            if request.starts_with("POST /api/v2/auth/login ") {
-                return http_response("200 OK", &[], br#"{"access_token":"new-token"}"#);
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
+                return http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh"}"#,
+                );
             }
             count.fetch_add(1, AtomicOrdering::SeqCst);
             if request.contains("authorization: Bearer new-token") {
@@ -1259,12 +1451,16 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_401_reads_share_one_reauthentication() {
-        let login_count = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&login_count);
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&refresh_count);
         let base = spawn_server(5, move |request| {
-            if request.starts_with("POST /api/v2/auth/login ") {
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
                 count.fetch_add(1, AtomicOrdering::SeqCst);
-                http_response("200 OK", &[], br#"{"access_token":"new-token"}"#)
+                http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh"}"#,
+                )
             } else if request.contains("authorization: Bearer new-token") {
                 http_response("200 OK", &[], br#"{"ok":true}"#)
             } else {
@@ -1277,7 +1473,316 @@ mod tests {
         let (a, b) = tokio::join!(accounts_a.list(), accounts_b.list());
         assert_eq!(a.unwrap()["ok"], true);
         assert_eq!(b.unwrap()["ok"], true);
-        assert_eq!(login_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(refresh_count.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn finance_401_replay_reuses_identical_body_and_key_and_reports_status() {
+        let finance_requests = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&finance_requests);
+        let base = spawn_server(3, move |request| {
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
+                assert!(request.contains(r#"{"refresh_token":"old-refresh"}"#));
+                return http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh","expires_in":77}"#,
+                );
+            }
+            captured.lock().unwrap().push(request.clone());
+            if request.contains("authorization: Bearer new-token") {
+                http_response(
+                    "200 OK",
+                    &[("X-Idempotency-Status", "replayed")],
+                    br#"{"ok":true}"#,
+                )
+            } else {
+                http_response("401 Unauthorized", &[], b"expired")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        let result = client
+            .finance()
+            .deposit_exact_with_idempotency_key(
+                7,
+                "12.50".parse().unwrap(),
+                Some("same payload".into()),
+                Some("stable-key-123".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.idempotency_status, Some(IdempotencyStatus::Replayed));
+        assert_eq!(result["ok"], true);
+        assert_eq!(
+            client.session_expires_in().await,
+            Some(Duration::from_secs(77))
+        );
+        let requests = finance_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first_body = requests[0].split("\r\n\r\n").nth(1).unwrap();
+        let replay_body = requests[1].split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(first_body, replay_body);
+        assert!(requests.iter().all(|request| {
+            request.contains("idempotency-key: stable-key-123")
+                && request.contains(r#""idempotency_key":"stable-key-123""#)
+        }));
+    }
+
+    #[tokio::test]
+    async fn concurrent_finance_401s_rotate_once_and_replay_each_once() {
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&refresh_count);
+        let base = spawn_server(5, move |request| {
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
+                count.fetch_add(1, AtomicOrdering::SeqCst);
+                return http_response(
+                    "200 OK",
+                    &[],
+                    br#"{"access_token":"new-token","refresh_token":"new-refresh"}"#,
+                );
+            }
+            assert!(request.contains(r#""idempotency_key":"concurrent-key""#));
+            if request.contains("authorization: Bearer new-token") {
+                http_response(
+                    "200 OK",
+                    &[("X-Idempotency-Status", "replayed")],
+                    br#"{"ok":true}"#,
+                )
+            } else {
+                http_response("401 Unauthorized", &[], b"expired")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        let a = client.finance();
+        let b = client.finance();
+        let op_a = a.deposit_exact_with_idempotency_key(
+            7,
+            "1.25".parse().unwrap(),
+            None,
+            Some("concurrent-key".into()),
+        );
+        let op_b = b.deposit_exact_with_idempotency_key(
+            7,
+            "1.25".parse().unwrap(),
+            None,
+            Some("concurrent-key".into()),
+        );
+        let (a, b) = tokio::join!(op_a, op_b);
+        assert_eq!(
+            a.unwrap().idempotency_status,
+            Some(IdempotencyStatus::Replayed)
+        );
+        assert_eq!(
+            b.unwrap().idempotency_status,
+            Some(IdempotencyStatus::Replayed)
+        );
+        assert_eq!(refresh_count.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn changed_finance_payload_with_same_key_surfaces_conflict() {
+        let call = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&call);
+        let base = spawn_server(2, move |request| {
+            assert!(request.contains("idempotency-key: stable-key-123"));
+            if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                assert!(request.contains(r#""amount":1.25"#));
+                http_response(
+                    "200 OK",
+                    &[("X-Idempotency-Status", "new")],
+                    br#"{"ok":true}"#,
+                )
+            } else {
+                assert!(request.contains(r#""amount":2.5"#));
+                http_response("409 Conflict", &[], b"idempotency payload conflict")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        let first = client
+            .finance()
+            .deposit_exact_with_idempotency_key(
+                7,
+                "1.25".parse().unwrap(),
+                None,
+                Some("stable-key-123".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.idempotency_status, Some(IdempotencyStatus::New));
+        assert!(matches!(
+            client
+                .finance()
+                .deposit_exact_with_idempotency_key(
+                    7,
+                    "2.5".parse().unwrap(),
+                    None,
+                    Some("stable-key-123".into()),
+                )
+                .await,
+            Err(Rtx5Error::Api {
+                status: StatusCode::CONFLICT,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn forbidden_never_triggers_refresh() {
+        let base = spawn_server(1, |request| {
+            assert!(request.starts_with("GET /Accounts "));
+            http_response("403 Forbidden", &[], b"denied")
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        assert!(matches!(
+            client.accounts().list().await,
+            Err(Rtx5Error::Api {
+                status: StatusCode::FORBIDDEN,
+                ..
+            })
+        ));
+        assert!(client.session().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_401_clears_rotating_pair_without_password_fallback() {
+        let base = spawn_server(2, |request| {
+            if request.starts_with("POST /api/v1/manager/auth/refresh ") {
+                assert!(request.contains(r#"{"refresh_token":"old-refresh"}"#));
+                http_response("401 Unauthorized", &[], b"expired refresh")
+            } else {
+                assert!(request.starts_with("GET /Accounts "));
+                http_response("401 Unauthorized", &[], b"expired access")
+            }
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        assert!(matches!(
+            client.accounts().list().await,
+            Err(Rtx5Error::AuthenticationExpired)
+        ));
+        assert!(client.session().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_login_identity_fields_and_tracks_server_ttl() {
+        let base = spawn_server(1, |request| {
+            assert!(request.starts_with("POST /api/v1/manager/auth/refresh "));
+            http_response(
+                "200 OK",
+                &[],
+                br#"{"access_token":"new-token","refresh_token":"new-refresh","expires_in":42,"token_type":"Bearer"}"#,
+            )
+        });
+        let client = authenticated_client(&base, RetryPolicy::default()).await;
+        client
+            .save_session(Session {
+                token: "old-token".into(),
+                broker_id: Some("broker-a".into()),
+                raw: json!({
+                    "access_token":"old-token",
+                    "refresh_token":"old-refresh",
+                    "login":99,
+                    "is_admin":true,
+                    "broker_id":"broker-a",
+                    "custom_identity":"keep-me"
+                }),
+            })
+            .await;
+        let session = client.auth().refresh().await.unwrap();
+        assert_eq!(session.raw["login"], 99);
+        assert_eq!(session.raw["is_admin"], true);
+        assert_eq!(session.raw["broker_id"], "broker-a");
+        assert_eq!(session.raw["custom_identity"], "keep-me");
+        assert_eq!(session.access_token(), "new-token");
+        assert_eq!(session.refresh_token(), Some("new-refresh"));
+        assert_eq!(
+            client.session_expires_in().await,
+            Some(Duration::from_secs(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_refresh_material_clears_stale_session_without_io() {
+        for (token, raw) in [
+            ("access", json!({"access_token":"access"})),
+            (
+                "access",
+                json!({"access_token":"access","refresh_token":""}),
+            ),
+            (
+                "access|bad refresh",
+                json!({"access_token":"access|bad refresh"}),
+            ),
+        ] {
+            let client = Rtx5Client::new("http://127.0.0.1:9").unwrap();
+            client
+                .save_session(Session {
+                    token: token.into(),
+                    broker_id: None,
+                    raw,
+                })
+                .await;
+            assert!(matches!(
+                client.auth().refresh().await,
+                Err(Rtx5Error::AuthenticationExpired)
+            ));
+            assert!(client.session().await.is_none());
+            assert_eq!(client.session_expires_in().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn login_expiry_hint_is_configurable_and_advisory() {
+        let client = Rtx5Client::builder()
+            .base_url("http://127.0.0.1:9")
+            .login_expiry_hint(Duration::from_secs(123))
+            .build()
+            .unwrap();
+        client
+            .save_session(Session {
+                token: "access".into(),
+                broker_id: None,
+                raw: json!({"access_token":"access","refresh_token":"refresh"}),
+            })
+            .await;
+        assert_eq!(
+            client.session_expires_in().await,
+            Some(Duration::from_secs(123))
+        );
+        assert!(
+            Rtx5Client::builder()
+                .base_url("https://host")
+                .login_expiry_hint(Duration::ZERO)
+                .build()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_posts_canonical_body_without_query_or_broker_id() {
+        let base = spawn_server(1, |request| {
+            assert!(request.starts_with("POST /Connect HTTP/1.1"));
+            assert!(!request.starts_with("POST /Connect?"));
+            assert!(request.contains(r#""user":"manager""#));
+            assert!(request.contains(r#""password":"secret""#));
+            assert!(request.contains(r#""server":"srv""#));
+            assert!(!request.contains("broker_id"));
+            http_response(
+                "200 OK",
+                &[],
+                br#"{"token":"access","refresh_token":"refresh","login":1,"is_admin":true,"broker_id":"b"}"#,
+            )
+        });
+        let client = Rtx5Client::builder()
+            .base_url(base)
+            .manager_login("manager")
+            .manager_password("secret")
+            .server("srv")
+            .broker_id("not-on-wire")
+            .build()
+            .unwrap();
+        let session = client.connect().await.unwrap();
+        assert_eq!(session.access_token(), "access");
+        assert_eq!(session.refresh_token(), Some("refresh"));
     }
 
     #[tokio::test]
@@ -1448,6 +1953,7 @@ mod tests {
             status,
             text: String::new(),
             retry_after: Some("20".into()),
+            idempotency_status: None,
         };
         assert_eq!(
             client.retry_delay(&response(StatusCode::TOO_MANY_REQUESTS), 0),
@@ -1617,6 +2123,7 @@ mod tests {
     fn idempotency_keys_are_unique() {
         let a = gen_idempotency_key();
         let b = gen_idempotency_key();
+        let (a, b) = (a.unwrap(), b.unwrap());
         assert_ne!(a, b);
         assert!(a.starts_with("rtx5-"));
     }
@@ -1624,8 +2131,8 @@ mod tests {
     // deploy-sdk-13: a caller-supplied key is preserved; empty is rejected.
     #[test]
     fn idempotency_headers_use_supplied_key() {
-        let headers = idempotency_headers(Some("my-key".into())).unwrap();
-        assert_eq!(headers.get("idempotency-key").unwrap(), "my-key");
+        let headers = idempotency_headers(Some("my-key-123".into())).unwrap();
+        assert_eq!(headers.get("idempotency-key").unwrap(), "my-key-123");
         assert!(idempotency_headers(Some("   ".into())).is_err());
         // None -> auto-generated, still present.
         assert!(

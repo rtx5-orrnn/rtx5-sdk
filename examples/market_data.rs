@@ -13,7 +13,7 @@ async fn main() -> rtx5_sdk::Result<()> {
     client.connect().await?;
 
     let tick = client.market_data().last_tick(["EURUSD", "XAUUSD"]).await?;
-    println!("last_tick={tick:#}");
+    println!("last_tick={tick:#?}");
 
     let candles = client
         .market_data()
@@ -25,7 +25,7 @@ async fn main() -> rtx5_sdk::Result<()> {
             },
         )
         .await?;
-    println!("candles={candles:#}");
+    println!("candles={candles:#?}");
 
     Ok(())
 }

@@ -33,6 +33,13 @@ pub enum Rtx5Error {
     #[error("response body is not valid UTF-8")]
     ResponseDecode,
 
+    #[error("response body did not match the expected {model} schema")]
+    ResponseSchema {
+        model: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+
     #[error("manager session is not connected; call connect() first")]
     NotConnected,
 
@@ -41,6 +48,12 @@ pub enum Rtx5Error {
 
     #[error("auth response did not contain a token")]
     MissingToken,
+
+    #[error("authentication expired; call connect() explicitly")]
+    AuthenticationExpired,
+
+    #[error("operation {operation} has no proven secure manager transport")]
+    UnsupportedSecureTransport { operation: &'static str },
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -80,9 +93,19 @@ impl fmt::Debug for Rtx5Error {
                 .field("content_length", content_length)
                 .finish(),
             Self::ResponseDecode => f.write_str("ResponseDecode"),
+            Self::ResponseSchema { model, source } => f
+                .debug_struct("ResponseSchema")
+                .field("model", model)
+                .field("source", source)
+                .finish(),
             Self::NotConnected => f.write_str("NotConnected"),
             Self::MissingConfig(name) => f.debug_tuple("MissingConfig").field(name).finish(),
             Self::MissingToken => f.write_str("MissingToken"),
+            Self::AuthenticationExpired => f.write_str("AuthenticationExpired"),
+            Self::UnsupportedSecureTransport { operation } => f
+                .debug_struct("UnsupportedSecureTransport")
+                .field("operation", operation)
+                .finish(),
             Self::InvalidInput(message) => f.debug_tuple("InvalidInput").field(message).finish(),
             Self::InsecureBaseUrl(url) => f.debug_tuple("InsecureBaseUrl").field(url).finish(),
         }
@@ -101,6 +124,12 @@ impl Rtx5Error {
             Rtx5Error::Api { body, .. } => Some(body.as_str()),
             _ => None,
         }
+    }
+
+    /// Parse the standard manager API error envelope without exposing it through
+    /// `Display` or `Debug`.
+    pub fn parsed_api_body(&self) -> Option<crate::types::ApiErrorBody> {
+        serde_json::from_str(self.api_body()?).ok()
     }
 }
 

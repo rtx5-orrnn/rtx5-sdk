@@ -24,15 +24,15 @@ Inferred from docs and examples:
 The built SDK provides these capabilities:
 
 1. Build an RTX5 client with a base URL, optional broker ID, manager login, manager password, server address, and optional injected HTTP client. Evidence: `src/client.rs`.
-2. Connect to RTX5 using manager credentials through `GET /Connect` and store the returned session in memory. Evidence: `src/client.rs`, `src/modules.rs`.
-3. Authenticate through a v2 JSON login endpoint at `POST /api/v2/auth/login`. Evidence: `src/modules.rs`.
+2. Connect securely through `POST /Connect` with manager credentials in a JSON body and store the returned session in memory. Evidence: `src/client.rs`, `src/modules.rs`.
+3. Rotate access/refresh tokens through `POST /api/v1/manager/auth/refresh`, including single-flight safe-read recovery. Evidence: `src/client.rs`, `src/modules.rs`.
 4. Disconnect a manager session through `GET /Disconnect`. Evidence: `src/client.rs`.
-5. Create trading accounts and create-and-deposit accounts through `/AccountCreate` and `/AccountCreateAndDeposit`. Evidence: `src/modules.rs`, `src/types.rs`.
-6. List accounts and fetch account details. Evidence: `src/modules.rs`, `docs/API_COVERAGE.md`.
+5. Create trading accounts through secure `POST /AccountCreate`; reject create-and-deposit locally until a secure manager POST contract exists. Evidence: `src/modules.rs`, `src/types.rs`.
+6. List accounts and fetch typed single/batch account details; set/get/clear restrictions and change master/investor passwords. Evidence: `src/modules.rs`, `docs/API_COVERAGE.md`.
 7. List, fetch, create, update, and delete trading groups. Evidence: `src/modules.rs`, `docs/API_COVERAGE.md`.
 8. List group symbols, list all symbol names, and fetch symbol details. Evidence: `src/modules.rs`.
 9. Fetch last ticks, candle/chart data, and tick history. Evidence: `src/modules.rs`, `examples/market_data.rs`.
-10. Send, close, and modify orders, and read positions and orders for a login. Evidence: `src/modules.rs`, `src/types.rs`.
+10. Read typed positions/opened orders and batch positions/deals. Manager order mutations fail locally until secure POST contracts exist. Evidence: `src/modules.rs`, `src/types.rs`.
 11. Perform finance operations including deposit, withdrawal, credit, correction, and bonus-style balance adjustments. Evidence: `src/modules.rs`, `src/types.rs`, `examples/finance.rs`.
 12. Retrieve deal history and daily reports for logins or groups. Evidence: `src/modules.rs`.
 13. Call unwrapped RTX5 manager endpoints through a raw GET or raw JSON POST helper. Evidence: `src/modules.rs`.
@@ -47,9 +47,9 @@ The built SDK provides these capabilities:
 | Production consumers should pin a release tag or exact commit. | `README.md`, `docs/RTX5_BROKER_CRM_INTEGRATION_PLAN.md`. |
 | Manager credentials and manager session tokens should remain server-side. | `README.md`, `docs/SECURITY.md`, `docs/CRM_INTEGRATION.md`. |
 | TLS is expected for SDK traffic. | `docs/SECURITY.md`; `Cargo.toml` configures `reqwest` with `rustls-tls`. |
-| The SDK accepts mixed RTX5 response shapes by returning `serde_json::Value` and wrapping plain text responses as JSON objects. | `README.md`, `src/client.rs`. |
+| Verified core reads use typed models; response surfaces without authoritative schemas remain `serde_json::Value`. | `README.md`, `src/modules.rs`, `src/types.rs`. |
 | Session state is stored in process memory using `tokio::sync::RwLock`. | `src/client.rs`. |
-| CI requires Rust formatting and tests on push to `main` and pull requests. | `.github/workflows/ci.yml`. |
+| CI requires stable formatting, check, all-target/all-feature tests, and warning-free Clippy. | `.github/workflows/ci.yml`. |
 | Rate limiting implementation | Not found in codebase. |
 | Caching implementation | Not found in codebase. |
 | Runtime health endpoint | Not found in codebase; this is a library, not a server process. |

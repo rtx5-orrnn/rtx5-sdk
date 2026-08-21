@@ -87,19 +87,25 @@ RTX5_TEST_LOGIN=123456
 
 ## How It Connects
 
-The default login path is `POST /api/v2/auth/login`.
+The default login path is secure `POST /Connect` with credentials in the JSON
+body. Explicit and `401`-recovery refresh uses
+`POST /api/v1/manager/auth/refresh`.
 
-After login, the SDK stores the manager session in memory and sends it as `Authorization: Bearer` on session-backed requests. The deprecated `GET /Connect` path still exists for legacy backends, but it is not the default.
+After login, the SDK stores the manager session in memory and sends only its
+access token as `Authorization: Bearer` on session-backed requests. Deprecated
+`GET /Connect` exists only with the `insecure-legacy-connect` feature.
 
 ## Main Modules
 
 - `auth` - manager login and session handling
-- `accounts` - account creation, list, details
+- `accounts` - secure account creation, list, typed single/batch details
+- `account_controls` - restriction set/get/clear
+- `users` - secure master/investor password changes
 - `groups` - group list, read, create, update, delete
 - `symbols` - symbol list and symbol details
 - `market_data` - last tick, candles, tick history
-- `trading` - send, close, modify orders; positions and orders
-- `finance` - deposit, withdraw, balance adjustment
+- `trading` - typed position/opened-order/batch reads; manager mutations blocked pending secure POST contracts
+- `finance` - secure idempotent deposit, withdraw, balance adjustment, transfer
 - `reports` - deal history and daily reports
 - `raw` - low-level fallback for manager endpoints not wrapped yet
 
@@ -150,7 +156,12 @@ cargo run --example create_account
 
 ## Important Notes
 
-- The SDK returns `serde_json::Value` for most responses, so CRM code must validate fields itself.
+- Core reads return typed `AccountDetails`, `Position`, `Order`, `Deal`, `Tick`,
+  `Candle`, and `DailyReport` models. Restriction, mutation, permission,
+  API-error, and idempotency results are typed as well. Group, symbol,
+  account-list, account-create, and tick-history responses intentionally remain
+  `serde_json::Value` until authoritative response contracts are established,
+  so CRM code must validate those flexible surfaces itself.
 - The SDK uses TLS by default.
 - Manager credentials and session tokens should stay server-side.
 - This crate does not implement CRM auth, RBAC, MFA, audit logging, storage, Docker, or deployment.

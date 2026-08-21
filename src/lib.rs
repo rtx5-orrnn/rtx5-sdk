@@ -11,7 +11,7 @@ mod types;
 pub use client::{RetryPolicy, Rtx5Client, Rtx5ClientBuilder, Session};
 pub use error::{Result, Rtx5Error};
 pub use modules::{
-    AccountsApi, AuthApi, FinanceApi, GroupsApi, MarketDataApi, RawApi, ReportsApi, SymbolsApi,
-    TradingApi,
+    AccountControlsApi, AccountsApi, AuthApi, FinanceApi, GroupsApi, MarketDataApi, RawApi,
+    ReportsApi, SymbolsApi, TradingApi, UsersApi,
 };
 pub use types::*;

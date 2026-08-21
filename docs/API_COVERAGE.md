@@ -1,73 +1,90 @@
-# API Coverage
+# API coverage
 
-SDK 0.2.0 wraps the following source-verified RTX5 manager operations. This is
-crate coverage, not proof that a particular broker enables each endpoint.
+SDK 0.2.0 exposes the source-verified manager operations below. `implemented`
+means the Rust client and contract tests exist; it is not evidence that a live
+broker enables the endpoint. `blocked-contract` means the public compatibility
+method fails locally with `UnsupportedSecureTransport` or no stream API ships.
 
-| SDK method | RTX5 endpoint |
+## Capability matrix
+
+| Capability | Status | Source-verified endpoint | Authentication |
+|---|---|---|---|
+| Secure manager login | implemented | `POST /Connect` | Manager credentials in JSON body |
+| Explicit/session refresh | implemented | `POST /api/v1/manager/auth/refresh` | Refresh token in JSON body |
+| Account creation | implemented | `POST /AccountCreate` | Manager bearer session |
+| Account create and deposit | blocked-contract | No secure manager POST contract | No network request |
+| Account details | implemented, typed | `GET /AccountDetails` | Manager bearer session |
+| Batch account details | implemented, typed | `GET /AccountDetailsMany` | Manager bearer session |
+| Restriction set/get/clear | implemented, typed | `GET /AccountRestrictSet`, `/AccountRestrictGet`, `/AccountRestrictClear` | Manager bearer session; server permissions apply |
+| Account disable or halt/resume with read-back | blocked-contract | No independent authoritative contract | No SDK operation |
+| Master password change | implemented, typed result | `POST /UserPasswordChange` with `USER_PASS_MAIN` | Manager bearer session; `manage_accounts` |
+| Investor password change | implemented, typed result | `POST /UserPasswordChange` with `USER_PASS_INVESTOR` | Manager bearer session; `manage_accounts` |
+| Position reads | implemented, typed | `GET /Positions` | Manager bearer session |
+| All/batch position reads | implemented, typed | `GET /PositionsAll` with optional pagination | Manager bearer session |
+| Opened order reads | implemented, typed | `GET /OpenedOrders` | Manager bearer session |
+| Manager order send/close/modify | blocked-contract | No secure manager POST contracts | No network request |
+| Deal history | implemented, typed | `GET /DealHistory` | Manager bearer session |
+| Batch deal reads | implemented, typed | `GET /DealRequestByLogins` | Manager bearer session |
+| Last tick | implemented, typed | `GET /TickLast` | Manager bearer session |
+| Candles | implemented, typed | `GET /ChartRequest` | Manager bearer session |
+| Tick history | implemented, untyped | `GET /TickHistory` | Manager bearer session |
+| Daily report by login/group | implemented, typed | `GET /DailyRequest`, `/DailyRequestByGroup` | Manager bearer session |
+| Deposit, withdrawal, adjustment, transfer | implemented, secure/idempotent | `POST /api/v1/manager/transactions/*` | Manager bearer session; stable key in body and header |
+| Tick stream | blocked-contract | `GET /OnTick` | Server currently requires deprecated query token |
+| Position stream | blocked-contract | `GET /OnPositionUpdate` | Server currently requires deprecated query token |
+| Deal stream | blocked-contract | `GET /OnDealUpdate` | Server currently requires deprecated query token |
+| Account stream | blocked-contract | `GET /OnAccountUpdate` | Server currently requires deprecated query token |
+
+The typed response set is `AccountDetails`, `Position`, `Order`, `Deal`, `Tick`,
+`Candle`, and `DailyReport`. Restriction, mutation, permission, API-error, and
+idempotency results also have public models. Group, symbol, account-list,
+account-create, and tick-history responses remain `serde_json::Value` because no
+authoritative typed contract was established for them.
+
+## Other implemented operations
+
+| SDK method | Endpoint |
 |---|---|
-| `client.connect()` / `auth().login_v2(...)` | `POST /api/v2/auth/login` (secure default) |
-| `auth().connect_manager_legacy(...)` *(deprecated)* | `GET /Connect` |
-| `accounts().create_trading_account(...)` | `GET /AccountCreate` |
-| `accounts().create_trading_account_exact(...)` | `GET /AccountCreate` |
-| `accounts().create_and_deposit(...)` | `GET /AccountCreateAndDeposit` |
-| `accounts().create_and_deposit_exact(...)` | `GET /AccountCreateAndDeposit` |
-| `accounts().list()` | `GET /Accounts` |
-| `accounts().details(login)` | `GET /AccountDetails` |
-| `groups().list()` | `GET /GroupList` |
-| `groups().get(group)` | `GET /GroupGet` |
-| `groups().create(GroupConfig)` | `POST /GroupCreate` (validated) |
-| `groups().update(GroupConfig)` | `POST /GroupUpdate` (validated) |
-| `groups().create_raw(body)` / `update_raw(body)` *(deprecated)* | `POST /GroupCreate` / `/GroupUpdate` |
-| `groups().delete(group)` | `GET /GroupDelete` |
-| `symbols().list_for_group(group)` | `GET /SymbolList` |
-| `symbols().all_names()` | `GET /SymbolsList` |
-| `symbols().get(symbol)` | `GET /SymbolGet` |
-| `market_data().last_tick(symbols)` | `GET /TickLast` |
-| `market_data().candles(symbol, range)` | `GET /ChartRequest` |
-| `market_data().tick_history(symbol, range)` | `GET /TickHistory` |
-| `trading().send_order(...)` | `GET /OrderSend` |
-| `trading().send_order_exact(...)` | `GET /OrderSend` |
-| `trading().close_order(...)` | `GET /OrderClose` |
-| `trading().close_order_exact(...)` | `GET /OrderClose` |
-| `trading().modify_order(...)` | `GET /OrderModify` |
-| `trading().modify_order_exact(...)` | `GET /OrderModify` |
-| `trading().positions(login)` | `GET /Positions` |
-| `trading().orders(login)` | `GET /Orders` |
-| `finance().deposit(...)` | `GET /Deposit` |
-| `finance().deposit_exact(...)` | `GET /Deposit` |
-| `finance().adjust_balance(...)` | `GET /BalanceAdjustment` |
-| `finance().adjust_balance_exact(...)` | `GET /BalanceAdjustment` |
-| `finance().withdraw(...)` | `GET /BalanceAdjustment` |
-| `finance().withdraw_exact(...)` | `GET /BalanceAdjustment` |
-| `reports().deal_history(...)` | `GET /DealHistory` |
-| `reports().daily_for_login(...)` | `GET /DailyRequest` |
-| `reports().daily_for_group(...)` | `GET /DailyRequestByGroup` |
-| `raw().get(...)` | Any manager GET endpoint with session token |
-| `raw().post_json(...)` | Any manager POST endpoint with session token |
+| `groups().list()` / `get(...)` | `GET /GroupList`, `/GroupGet` |
+| `groups().create(...)` / `update(...)` | `POST /GroupCreate`, `/GroupUpdate` |
+| `groups().delete(...)` | `GET /GroupDelete` |
+| `symbols().list_for_group(...)` / `all_names()` / `get(...)` | `GET /SymbolList`, `/SymbolsList`, `/SymbolGet` |
+| `raw().get(...)` / `post_json(...)` | Caller-selected manager endpoint; explicitly non-retried |
 
-Every listed mutation that has an exact counterpart also has an
-`_exact_with_idempotency_key` variant; legacy keyed mutations retain their
-`_with_idempotency_key` variants. Headers express request identity only. The
-crate cannot guarantee server-side de-duplication.
+The insecure legacy `GET /Connect` login exists only when the
+`insecure-legacy-connect` feature is enabled and is deprecated. Normal
+session-backed requests use only the access token as an `Authorization: Bearer`
+credential; the refresh token is never put in a URL or bearer header.
 
-## Automatic replay classification
+## Refresh, retries, and mutation replay
 
-Only these reads use configured transport/status retries and one-time `401`
-reauthentication: account list/details; group list/get; symbol list/all/get;
-last tick/candles/tick history; positions/orders; deal history; daily reports.
+Safe reads use bounded transport/status retries. After a `401`, the client runs
+a single-flight refresh, atomically rotates the access/refresh pair, and replays
+the read once. An explicit `auth().refresh()` uses the same operation. A failed
+or unusable refresh clears the stale session; the SDK does not silently fall
+back to replaying manager credentials.
 
-Login/connect, disconnect, account/group/trading/finance mutations, deprecated
-raw group writes, and both `RawApi` methods are sent once. Classification is by
-SDK operation, not HTTP verb, because several state changes use `GET`.
+`POST /AccountCreate` is sent once and has no claimed server idempotency.
+Create-and-deposit and manager order mutations do zero I/O because only
+credential/money-bearing GET contracts were available. Secure finance mutations
+use a stable key in both the request body and `Idempotency-Key` header. A caller
+may retry only the same logical operation with the identical key and payload;
+this is not a universal idempotency claim for other endpoints.
 
-## Deferred coverage
+## Decimal and streaming boundaries
 
-- Responses remain `serde_json::Value`; typed RTX5 response DTOs await
-  authoritative schemas or captured fixtures.
-- WebSocket/streaming and every-tick recovery guarantees are not implemented.
-- Password change, account disable/resume, and other lifecycle wrappers await
-  confirmed endpoint contracts. `RawApi` is the caller-controlled fallback.
-- Refresh tokens can be parsed from `Session::refresh_token`, but no refresh
-  HTTP endpoint is implemented. Safe-read recovery uses secure re-login.
-- AUJ adoption, broker availability, and production readiness are outside this
-  source-only coverage table and require separate live verification.
+`DecimalValue` parses decimal strings and JSON numeric tokens without routing
+through an SDK `f64`. Its normal serde serialization is a decimal string; secure
+finance request builders emit a validated JSON number to match their backend
+contract. The SDK preserves the lexical value it receives, but cannot recover
+precision already lost before serialization by an upstream Go `float64`.
+
+The four requested WebSocket streams are not shipped. The current server source
+requires a deprecated `?id=<token>` upgrade credential, while the SDK requires
+secrets to stay out of URLs. The server also lacks an exhaustive versioned event
+schema and authoritative sequence/event identity contract. Consequently this
+crate makes no gap-free, deduplication, replay, or reconnect-authority promise.
+
+AUJ adoption, AUJ-specific lint compliance, live broker compatibility,
+production readiness, and deployment are not established by this source-only
+matrix.

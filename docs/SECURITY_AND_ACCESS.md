@@ -6,11 +6,10 @@ The SDK authenticates to RTX5 with manager credentials supplied to `Rtx5ClientBu
 
 | Flow | Implementation | Evidence |
 |---|---|---|
-| Manager connect (default) | `Rtx5Client::connect()` calls the secure `login_v2` flow: `POST /api/v2/auth/login` with the manager user, password, server, and optional broker ID in the JSON body, so the password never appears in a URL/query string. | `src/client.rs`, `src/modules.rs` |
-| Legacy connect (deprecated) | `GET /Connect` with credentials in the query string is retained only via the `#[deprecated]` `AuthApi::connect_manager_legacy` for backends that have not migrated; it is not the default. | `src/modules.rs` |
-| V2 login | `POST /api/v2/auth/login` with JSON body containing manager user, manager password, server, and optional broker ID. | `src/modules.rs` |
+| Manager connect (default) | `Rtx5Client::connect()` calls secure `POST /Connect` with manager user, password, and server in the JSON body, so the password never appears in a URL/query string. | `src/client.rs`, `src/modules.rs` |
+| Legacy connect (deprecated) | `GET /Connect` with credentials in the query string exists only with the `insecure-legacy-connect` feature. | `src/modules.rs` |
 | Session storage | SDK stores access/refresh material in a private in-memory session protected by `tokio::sync::RwLock`; SDK-owned token strings use best-effort zeroization on replacement/drop. | `src/client.rs` |
-| Token extraction | SDK accepts `access_token`, `token`, `session_token`, or `id` fields in that precedence. `Session::refresh_token()` exposes a JSON `refresh_token` or the refresh half of an exact non-empty `<access>\|<refresh>` token. Malformed pipe strings remain opaque. No refresh HTTP endpoint is called. | `src/client.rs` |
+| Token extraction / refresh | SDK extracts access and refresh material, exposes `auth().refresh()`, and uses single-flight `POST /api/v1/manager/auth/refresh` after a safe-read `401`. | `src/client.rs`, `src/modules.rs` |
 | Session use | Session-backed calls authenticate with `Authorization: Bearer` only. The legacy `?id=<token>` query transport has been removed, so the session token is never placed in a URL/query string. | `src/client.rs` |
 | Password hashing | Not found in codebase. |
 | MFA / TOTP | Not found in codebase. |
@@ -41,8 +40,8 @@ This matrix combines implemented SDK capabilities with documented CRM-side contr
 | Save RTX5 credentials/settings | No | Documented admin action | Stores and uses settings outside SDK | `docs/CRM_INTEGRATION.md` |
 | Create trading account | No direct SDK access | Approves in documented flow | Calls `/AccountCreate` | `src/modules.rs`, `docs/CRM_INTEGRATION.md` |
 | List groups and symbols | No direct SDK access | Documented admin UI action | Calls `/GroupList`, `/SymbolList`, `/SymbolsList`, `/SymbolGet` | `src/modules.rs`, `docs/CRM_INTEGRATION.md` |
-| Deposit / withdraw / adjust balance | No direct SDK access | Documented approval required | Calls `/Deposit` or `/BalanceAdjustment` | `src/modules.rs`, `docs/RTX5_BROKER_CRM_INTEGRATION_PLAN.md` |
-| Send / close / modify orders | No direct SDK access | Documented as disabled by default unless broker enables it | Calls `/OrderSend`, `/OrderClose`, `/OrderModify` | `src/modules.rs`, `docs/RTX5_BROKER_CRM_INTEGRATION_PLAN.md` |
+| Deposit / withdraw / adjust balance | No direct SDK access | Documented approval required | Calls secure `/api/v1/manager/transactions/*` POST routes | `src/modules.rs`, `docs/API_COVERAGE.md` |
+| Send / close / modify orders | No direct SDK access | Contract blocked | SDK returns `UnsupportedSecureTransport` without I/O | `src/modules.rs`, `docs/API_COVERAGE.md` |
 | Pull reports | No direct SDK access | Documented admin/reporting use | Calls `/DealHistory`, `/DailyRequest`, `/DailyRequestByGroup` | `src/modules.rs`, `docs/API_COVERAGE.md` |
 | Raw endpoint calls | No direct SDK access | Not explicitly assigned | Calls caller-supplied manager endpoint path | `src/modules.rs` |
 
@@ -65,7 +64,7 @@ Recommended manager rights from existing docs:
 | Encryption at rest | Not implemented in this repo. Existing docs require the consuming CRM backend to encrypt manager credentials at rest. | `docs/SECURITY.md`, `docs/CRM_INTEGRATION.md` |
 | Password hashing | Not found in codebase. |
 | Manager password handling | Stored privately in best-effort zeroizing memory after builder configuration; used for secure login. Builder/client `Debug` output redacts it. | `src/client.rs`, `src/modules.rs` |
-| Trader password handling | Account creation request includes `master_password` and optional `investor_password`, which are sent as query parameters to `/AccountCreate`. | `src/types.rs`, `src/modules.rs` |
+| Trader password handling | Account creation sends `master_password` and optional `investor_password` in a `POST /AccountCreate` JSON body. Password change uses secret-redacted `POST /UserPasswordChange`. | `src/types.rs`, `src/modules.rs` |
 | Session token handling | Stored in best-effort zeroizing SDK-owned memory and sent as a bearer credential. Public `Session` clones can be explicitly cleared with `zeroize::Zeroize`. | `src/client.rs` |
 | PII handling | Account creation fields include email, first/last name, phone, country, city, address, ZIP, company, and comment. No masking or redaction implementation is present in this repo. | `src/types.rs` |
 | Logging | No runtime logging implementation is present in the SDK. Existing docs specify what the consuming CRM should log and what it must not log. | `docs/SECURITY.md` |
@@ -105,7 +104,7 @@ Secret manager integration, environment-specific config loading, rotation automa
 | CSRF protection | Not found in codebase; this is not a server. |
 | SQL injection protection | Not applicable in this repo; no database access is implemented. |
 | Dependency scanning | Not found in codebase. |
-| CI security checks | Not found in codebase; CI runs format and tests only. | `.github/workflows/ci.yml` |
+| CI quality checks | Stable format, check, all-target/all-feature tests, and warning-free Clippy. Dedicated dependency/secret scanning is not configured. | `.github/workflows/ci.yml` |
 
 ## Access matrix
 
@@ -123,7 +122,7 @@ Secret manager integration, environment-specific config loading, rotation automa
 These are neutral observations from the repo as-is:
 
 1. The default `connect()` uses the secure `login_v2` POST-body flow, so manager credentials are no longer placed in a URL/query string. The legacy `GET /Connect` (credentials in the query) remains only as the `#[deprecated]` `connect_manager_legacy` for unmigrated backends. Evidence: `src/client.rs`, `src/modules.rs`.
-2. Account creation sends trader passwords as query parameters to `/AccountCreate`. Evidence: `src/modules.rs`.
+2. Account creation and password change use JSON POST bodies. Create-and-deposit and manager order mutations fail locally because no secure manager POST contract was verified. Evidence: `src/modules.rs`.
 3. Session-backed requests authenticate with `Authorization: Bearer` only; the session token is no longer placed in an `id` query parameter. Evidence: `src/client.rs`.
 4. `Rtx5Error::Api` retains the raw response body on the field, but both `Display` and `Debug` redact it. The body is reachable only through explicit field access or `Rtx5Error::api_body()`; callers exposing it remain responsible for redaction. Evidence: `src/error.rs`, `src/client.rs`.
 5. SDK-owned manager password and stored session token strings use best-effort zeroization on replacement/drop. Public `Session`, `ManagerLoginRequest`, `CreateAccountRequest`, and their exact account counterparts implement `zeroize::Zeroize` for caller-invoked clearing. This cannot erase allocator copies, serializer/HTTP buffers, or caller clones. Evidence: `src/client.rs`, `src/types.rs`.
@@ -146,11 +145,10 @@ disconnect, every mutation (including state-changing `GET` endpoints), and both
 `RawApi` methods are not automatically retried or reauthenticated.
 
 On the first `401` from a safe read, the SDK coordinates concurrent callers and
-performs one secure `POST /api/v2/auth/login` reauthentication when configured
-manager credentials are available. It then replays the read once. A second
-`401` stops. This is not refresh-token rotation: `Session::refresh_token()` is
-an accessor for future contract-backed work, and no refresh endpoint exists in
-this crate.
+performs one `POST /api/v1/manager/auth/refresh`, atomically rotates the token
+pair, and replays the read once. A second `401` stops. An unusable or rejected
+refresh clears the stale session rather than silently replaying manager
+credentials.
 
 Every success and error body, including authentication and retry attempts, is
 incrementally limited to 8 MiB by default. Set
@@ -161,10 +159,11 @@ Configured base URL path prefixes are preserved. Caller-supplied raw paths
 cannot be absolute and cannot contain dot segments, backslashes, embedded query
 or fragment text; this keeps `RawApi` beneath the configured prefix.
 
-Idempotency headers do not change replay classification. The SDK supplies or
-accepts a stable `Idempotency-Key` for supported mutations, but server-side
-de-duplication is not proven or guaranteed by this repository.
+Secure finance routes put one stable key in both the body and
+`Idempotency-Key` header and permit a controlled auth replay only with the
+identical payload. This contract is not a universal idempotency claim.
 
-WebSocket streaming, typed RTX5 responses, lifecycle wrappers, AUJ adoption,
-and broker production readiness are outside this security/source audit and
-require authoritative contracts or live validation.
+Core typed reads and restriction/password lifecycle wrappers are implemented.
+WebSocket streaming remains contract-blocked by query-token authentication and
+the missing authoritative event/sequence contract. AUJ adoption/compliance and
+broker production readiness require separate evidence.
