@@ -37,6 +37,45 @@ applications do not compile or pull in the NATS transport.
 
 ## 2. Configure server-side environment variables
 
+### Exact AUJ location
+
+Put the NATS connection values in:
+
+```text
+AUJ-Backend/.env
+```
+
+This path means the `.env` file at the root of the **consuming AUJ backend
+repository**. It does **not** mean `rtx5-sdk/.env`; the SDK is a library and
+does not own or load the AUJ runtime environment.
+
+Copy this block into `AUJ-Backend/.env` and replace every placeholder locally:
+
+```dotenv
+RTX5_NATS_URL=tls://<host>:4222
+RTX5_NATS_USER=<dedicated-user>
+RTX5_NATS_PASSWORD=<password>
+```
+
+Never paste real values into chat, source control, documentation, browser code,
+or mobile code, and never commit the populated `.env`. After the values have
+been added locally or injected by the deployment secret manager, live
+connectivity and event-delivery testing can proceed.
+
+The RTX5 provider must also:
+
+- actually publish position events on `rtx5.positions.<account-login>`;
+- grant the AUJ service identity subscribe-only access to the assigned account
+  subjects (no broad wildcard or publish permission); and
+- provide its CA certificate and trust-installation requirements when the TLS
+  certificate is private or self-signed. The current SDK uses the runtime's
+  trusted CA store; it does not expose a custom-CA environment variable.
+
+Existing RTX5 Manager HTTP credentials authenticate a different protocol and
+cannot replace the broker/provider NATS credentials. Likewise, a local
+`nats://localhost:4222` instance cannot deliver remote broker position events
+unless the provider explicitly publishes or bridges those events into it.
+
 The complete example uses these variables:
 
 | Variable | Purpose |
@@ -120,7 +159,10 @@ environment or secret inputs.
 ### NATS credentials file
 
 For a standard NATS JWT/NKey credentials file, mount the file into the backend
-runtime and pass only its protected path:
+runtime and pass only its protected path. If AUJ chooses to name that path with
+`RTX5_NATS_CREDENTIALS_FILE`, it must select the credentials-file branch in its
+application code shown below; the SDK does not automatically read `.env` or
+switch authentication modes:
 
 ```rust
 use rtx5_sdk::{NatsAuth, NatsPositionClient};
