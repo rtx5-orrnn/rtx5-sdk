@@ -3,6 +3,8 @@
 ## Hard Rules
 
 - Do not put RTX5 manager credentials in the browser, mobile app, or public JavaScript.
+- Do not put NATS URLs or credentials in the browser/mobile app; use a dedicated,
+  least-privilege backend service identity restricted to approved account subjects.
 - Store manager credentials only on the broker CRM backend.
 - Encrypt manager credentials at rest.
 - Use TLS for all SDK traffic.
@@ -41,6 +43,13 @@ Do not log:
 - trader password
 - bearer token/session token
 - full payment details
+- NATS passwords, JWTs, NKey seeds, or credentials-file contents
+
+The optional NATS transport requires `tls://` by default and rejects URL
+credentials, query strings, fragments, and server pools. Plain `nats://` is
+accepted only for an explicitly opted-in loopback address. The SDK does not
+provision NATS users/ACLs or make the internal plaintext listener safe to expose
+to the Internet. Use a private network or an approved TLS/mTLS endpoint.
 
 ## Deployment
 

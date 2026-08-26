@@ -125,6 +125,15 @@ event contract, these streams are `blocked-contract`. The SDK does not promise
 gap detection, duplicate protection, gap-free delivery, authoritative reconnect,
 or live stream compatibility.
 
+With the optional `nats` feature, a CRM/AUJ backend can separately consume an
+exact `rtx5.positions.<login>` Core NATS subject using dedicated NATS auth. This
+does not alter the HTTP client trust domain or unblock the query-token WebSocket
+routes. The Core subscriber preserves heterogeneous JSON and is a low-latency
+change signal only. It emits reconciliation markers for bootstrap, reconnect,
+transport/status loss, and invalid identity/payload; the consumer then reads the
+authoritative account snapshot through `TradingApi::positions(login)`. Core NATS
+has no durable consumer, acknowledgment, sequence, resume, or replay state here.
+
 ## Security and operational boundaries
 
 Request paths cannot escape the configured base prefix, response bodies are

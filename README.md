@@ -67,6 +67,7 @@ async fn main() -> rtx5_sdk::Result<()> {
 | `trading` | Typed position/opened-order/batch reads; unsafe mutations are blocked |
 | `reports` | Deal history and daily reports |
 | `raw` | Low-level fallback for endpoints not yet wrapped |
+| `nats` (optional feature) | Backend-only, account-scoped Core NATS position signals |
 
 ## Integration Docs
 
@@ -106,6 +107,38 @@ $env:RTX5_TRADER_PASSWORD="<generated-strong-password>"
 cargo run --example connect
 cargo run --example create_account
 ```
+
+## Real-time position signals (optional Core NATS)
+
+For a complete backend integration walkthrough, see
+[NATS_REALTIME_POSITIONS_GUIDE.md](NATS_REALTIME_POSITIONS_GUIDE.md).
+
+Enable `features = ["nats"]` to subscribe from the CRM/AUJ backend to exactly
+`rtx5.positions.<positive-login>`. NATS authentication is a separate service
+identity from the RTX5 manager session. TLS (`tls://`) is required by default;
+plaintext is available only through an explicit loopback opt-in for local tests.
+
+```powershell
+cargo run --example nats_positions --features nats
+```
+
+The safe consumer sequence is: establish the account subscription, fetch the
+authoritative account snapshot with `trading().positions(login)`, then apply
+live events idempotently. Every `ReconcileRequired` item triggers another
+account snapshot. Do not put `positions_all()` on a timer: it remains a
+manager-wide manual compatibility snapshot, not a live transport.
+
+This is a Core NATS subscription, even when the server has JetStream enabled or
+a matching stream. It is ephemeral and can lose events during disconnects,
+process failure, or backpressure. It supplies no SDK sequence, resume cursor,
+replay, deduplication, total-order, or gap-free guarantee. Current publishers
+also mix best-effort Core events and a JetStream-backed trade outbox on the same
+subject family, so durability cannot be inferred from the subject name. Payloads
+are preserved as heterogeneous JSON and any payload account identity must match
+the exact subscribed login.
+
+NATS URL and credentials stay in the backend. Browser/mobile clients continue
+to consume the backend's own authenticated WebSocket or SSE contract.
 
 ## Transport hardening in 0.2.0
 
@@ -179,7 +212,7 @@ contract was verified for them.
 - Account creation is `POST /AccountCreate`, is never automatically replayed, and carries no server idempotency claim. Finance POST routes carry the same stable key in the JSON body and header and may replay only with the identical key/payload. This is not a universal idempotency guarantee.
 - Typed reads include account details, positions, opened orders, deals, last ticks, candles, and daily reports. Batch account, position, and deal reads are implemented. Unverified response surfaces remain `serde_json::Value`.
 - Account restriction set/get/clear and secure master/investor password change are implemented. Account disable or halt/resume is not advertised because no independent read-back contract was verified.
-- WebSocket tick/position/deal/account streams are `blocked-contract`: the server currently requires query-token authentication and lacks an authoritative exhaustive event/sequence contract. No gap-free or reconnect-authority guarantee is made.
+- Query-token WebSocket tick/position/deal/account streams remain `blocked-contract`. The optional backend-only Core NATS position signal is separate and deliberately uses REST snapshots for bootstrap/recovery; no gap-free or reconnect-authority guarantee is made.
 - `DecimalValue` preserves the lexical decimal delivered to the SDK, but cannot recover precision already lost through upstream Go `float64` serialization.
 - This release does not establish AUJ integration, every-tick recovery, live broker compatibility, or production readiness. Those require the consuming application, authoritative contracts, credentials, and live verification outside this repository.
 

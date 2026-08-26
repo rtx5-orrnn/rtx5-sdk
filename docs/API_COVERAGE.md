@@ -32,6 +32,7 @@ method fails locally with `UnsupportedSecureTransport` or no stream API ships.
 | Deposit, withdrawal, adjustment, transfer | implemented, secure/idempotent | `POST /api/v1/manager/transactions/*` | Manager bearer session; stable key in body and header |
 | Tick stream | blocked-contract | `GET /OnTick` | Server currently requires deprecated query token |
 | Position stream | blocked-contract | `GET /OnPositionUpdate` | Server currently requires deprecated query token |
+| Account position signal | implemented with optional `nats` feature | Core NATS `rtx5.positions.<positive-login>` | Dedicated backend NATS credentials; TLS by default |
 | Deal stream | blocked-contract | `GET /OnDealUpdate` | Server currently requires deprecated query token |
 | Account stream | blocked-contract | `GET /OnAccountUpdate` | Server currently requires deprecated query token |
 
@@ -84,6 +85,15 @@ requires a deprecated `?id=<token>` upgrade credential, while the SDK requires
 secrets to stay out of URLs. The server also lacks an exhaustive versioned event
 schema and authoritative sequence/event identity contract. Consequently this
 crate makes no gap-free, deduplication, replay, or reconnect-authority promise.
+
+The optional `nats` feature is a distinct backend-to-backend position signal,
+not the blocked WebSocket contract. Its high-level API constructs one exact
+account subject and exposes no raw subscribe/client escape hatch. Heterogeneous
+JSON is retained and payload identity mismatches are rejected. Core NATS is
+ephemeral: it has no SDK sequence/resume/replay contract, and a JetStream-enabled
+server does not make a Core subscriber durable. Callers subscribe first and use
+`TradingApi::positions(login)` as the authoritative bootstrap/reconnect/error
+snapshot. `positions_all()` is not recommended as a polling loop.
 
 AUJ adoption, AUJ-specific lint compliance, live broker compatibility,
 production readiness, and deployment are not established by this source-only

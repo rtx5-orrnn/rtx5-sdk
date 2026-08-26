@@ -58,6 +58,10 @@ pub enum Rtx5Error {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[cfg(feature = "nats")]
+    #[error("nats transport error: {message}")]
+    NatsTransport { message: String },
+
     #[error(
         "insecure base url: {0} is plaintext http; pass a https url or call \
          allow_insecure_http(true) to opt in (only safe on loopback/VPN)"
@@ -107,6 +111,11 @@ impl fmt::Debug for Rtx5Error {
                 .field("operation", operation)
                 .finish(),
             Self::InvalidInput(message) => f.debug_tuple("InvalidInput").field(message).finish(),
+            #[cfg(feature = "nats")]
+            Self::NatsTransport { message } => f
+                .debug_struct("NatsTransport")
+                .field("message", message)
+                .finish(),
             Self::InsecureBaseUrl(url) => f.debug_tuple("InsecureBaseUrl").field(url).finish(),
         }
     }
