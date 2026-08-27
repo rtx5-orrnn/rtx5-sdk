@@ -9,6 +9,10 @@ mod modules;
 #[cfg(feature = "nats")]
 pub mod nats;
 mod types;
+#[cfg(feature = "websocket-v1")]
+mod websocket_protocol;
+#[cfg(feature = "websocket-v1")]
+mod websocket_transport;
 
 pub use client::{RetryPolicy, Rtx5Client, Rtx5ClientBuilder, Session};
 pub use error::{Result, Rtx5Error};
@@ -22,3 +26,14 @@ pub use nats::{
     PositionEvent, PositionStreamItem, PositionSubscription, ReconcileReason,
 };
 pub use types::*;
+#[cfg(feature = "websocket-v1")]
+pub use websocket_protocol::{
+    WebSocketAccountStream, WebSocketConnectionState, WebSocketEvent, WebSocketEventData,
+    WebSocketHeartbeat, WebSocketLimits, WebSocketProtocolError, WebSocketProtocolErrorCode,
+    WebSocketReconcileReason, WebSocketReconcileRequired, WebSocketScope, WebSocketStreamItem,
+    WebSocketSubscriptionAck,
+};
+#[cfg(feature = "websocket-v1")]
+pub use websocket_transport::{
+    WebSocketReconnectPolicy, WebSocketSubscription, WebSocketV1Client, WebSocketV1ClientBuilder,
+};
