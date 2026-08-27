@@ -194,6 +194,47 @@ no replay, never derive position, P&L, or account state from it. Treat every
 message as the latest observed quote. Authoritative state comes from REST or,
 once deployed, from `websocket-v1`.
 
+## Gateway `/ws/v2` stream (optional `gateway-ws`)
+
+Enable `features = ["gateway-ws"]` to stream account state and market data from
+the gateway. See [GATEWAY_WS_V2_IMPLEMENTATION.md](GATEWAY_WS_V2_IMPLEMENTATION.md)
+for the full protocol, deployment notes, and reconciliation rules.
+
+```powershell
+cargo run --example gateway_stream --features gateway-ws
+```
+
+```rust
+let stream = client.gateway_stream().connect().await?;
+stream.subscribe(&GatewayChannel::Positions(10019)).await?;
+stream.subscribe(&GatewayChannel::Ticks("EURUSD".into())).await?;
+
+while let Some(message) = stream.recv().await? {
+    match message {
+        GatewayMessage::Data { channel, data } => { /* .. */ }
+        GatewayMessage::Error { channel, message } => { /* rejected */ }
+        _ => {}
+    }
+}
+```
+
+Channels are a typed enum, so an unroutable channel cannot be built:
+`Positions(login)`, `Account(login)`, `Metrics(login)`, `Ticks(symbol)`, and
+`Candles(symbol, timeframe)`. `orders`, `deals`, and `depth` are deliberately
+absent -- the gateway parses them and answers
+`Channel unavailable: live subscription is not supported`.
+
+Account channels require `gateway_bearer_token`; the server derives broker and
+role scope from the JWT claims. **Connecting without a token succeeds** and
+silently yields public channels only, so the SDK refuses account subscriptions
+locally rather than letting that pass unnoticed. The token is sent only as
+`Authorization: Bearer`; the gateway also accepts `?token=`, which this client
+never uses.
+
+Like the feed, this stream has no delivery sequence, no snapshot/delta marking,
+and no replay. Reconcile against REST after every reconnect and make no
+gap-free claim.
+
 ## Transport hardening in 0.2.0
 
 - Classified safe reads retry connect failures, timeouts, and HTTP `429`, `502`, `503`, and `504`. The default `RetryPolicy` allows two retries with a 100 ms exponential base delay and a 30 s ceiling. Set `max_retries` to `0` to disable them. Mutations, authentication, disconnect, and `RawApi` calls are never automatically retried.

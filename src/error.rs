@@ -60,7 +60,7 @@ pub enum Rtx5Error {
 
     /// A WebSocket v1 I/O failure. Transport details are deliberately omitted:
     /// underlying clients can retain request URLs, headers, or peer-provided text.
-    #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+    #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
     #[error("websocket transport failed (details redacted)")]
     WebSocketTransport,
 
@@ -68,7 +68,7 @@ pub enum Rtx5Error {
     ///
     /// Only the status code is retained because upgrade headers and bodies can
     /// contain cookies or diagnostic data supplied by an untrusted peer.
-    #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+    #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
     #[error("websocket upgrade failed{status}", status = status.map(|value| format!(" with status {value}")).unwrap_or_default())]
     WebSocketUpgrade { status: Option<u16> },
 
@@ -83,7 +83,7 @@ pub enum Rtx5Error {
     ///
     /// The close reason is intentionally not retained: it is peer-controlled
     /// text and must never be surfaced through SDK logs.
-    #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+    #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
     #[error("websocket closed{code}", code = code.map(|value| format!(" with code {value}")).unwrap_or_default())]
     WebSocketClosed { code: Option<u16> },
 
@@ -140,9 +140,9 @@ impl fmt::Debug for Rtx5Error {
                 .field("operation", operation)
                 .finish(),
             Self::InvalidInput(message) => f.debug_tuple("InvalidInput").field(message).finish(),
-            #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+            #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
             Self::WebSocketTransport => f.write_str("WebSocketTransport(<redacted>)"),
-            #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+            #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
             Self::WebSocketUpgrade { status } => f
                 .debug_struct("WebSocketUpgrade")
                 .field("status", status)
@@ -152,7 +152,7 @@ impl fmt::Debug for Rtx5Error {
                 .debug_struct("WebSocketProtocol")
                 .field("code", code)
                 .finish(),
-            #[cfg(any(feature = "websocket-v1", feature = "feed"))]
+            #[cfg(any(feature = "websocket-v1", feature = "feed", feature = "gateway-ws"))]
             Self::WebSocketClosed { code } => f
                 .debug_struct("WebSocketClosed")
                 .field("code", code)

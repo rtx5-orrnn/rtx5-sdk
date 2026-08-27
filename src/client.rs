@@ -51,6 +51,12 @@ pub(crate) struct Inner {
     pub(crate) market_data_base_url: Option<Url>,
     #[cfg_attr(not(feature = "feed"), allow(dead_code))]
     pub(crate) broker_feed_token: Option<Zeroizing<String>>,
+    /// Gateway origin for the `/ws/v2` stream. A third origin with a third
+    /// credential: a manager session is never sent to the gateway.
+    #[cfg_attr(not(feature = "gateway-ws"), allow(dead_code))]
+    pub(crate) gateway_base_url: Option<Url>,
+    #[cfg_attr(not(feature = "gateway-ws"), allow(dead_code))]
+    pub(crate) gateway_bearer_token: Option<Zeroizing<String>>,
     pub(crate) broker_id: Option<String>,
     pub(crate) manager_login: Option<String>,
     pub(crate) manager_password: Option<Zeroizing<String>>,
@@ -80,6 +86,8 @@ pub struct Rtx5ClientBuilder {
     base_url: Option<String>,
     market_data_base_url: Option<String>,
     broker_feed_token: Option<Zeroizing<String>>,
+    gateway_base_url: Option<String>,
+    gateway_bearer_token: Option<Zeroizing<String>>,
     broker_id: Option<String>,
     manager_login: Option<String>,
     manager_password: Option<Zeroizing<String>>,
@@ -97,6 +105,8 @@ impl Default for Rtx5ClientBuilder {
             base_url: None,
             market_data_base_url: None,
             broker_feed_token: None,
+            gateway_base_url: None,
+            gateway_bearer_token: None,
             broker_id: None,
             manager_login: None,
             manager_password: None,
@@ -173,6 +183,8 @@ impl fmt::Debug for Rtx5ClientBuilder {
             .field("base_url", &self.base_url)
             .field("market_data_base_url", &self.market_data_base_url)
             .field("broker_feed_token", &"<redacted>")
+            .field("gateway_base_url", &self.gateway_base_url)
+            .field("gateway_bearer_token", &"<redacted>")
             .field("broker_id", &self.broker_id)
             .field("manager_login", &self.manager_login)
             .field("manager_password", &"<redacted>")
@@ -727,6 +739,20 @@ impl Rtx5ClientBuilder {
         self
     }
 
+    /// Gateway origin used by the `/ws/v2` stream. Required only for
+    /// [`Rtx5Client::gateway_stream`]; it never configures manager calls.
+    pub fn gateway_base_url(mut self, gateway_base_url: impl Into<String>) -> Self {
+        self.gateway_base_url = Some(gateway_base_url.into());
+        self
+    }
+
+    /// Gateway JWT for the `/ws/v2` stream. It is sent only as an
+    /// `Authorization: Bearer` header, never in a URL.
+    pub fn gateway_bearer_token(mut self, gateway_bearer_token: impl Into<String>) -> Self {
+        self.gateway_bearer_token = Some(Zeroizing::new(gateway_bearer_token.into()));
+        self
+    }
+
     pub fn broker_id(mut self, broker_id: impl Into<String>) -> Self {
         self.broker_id = Some(broker_id.into());
         self
@@ -831,6 +857,21 @@ impl Rtx5ClientBuilder {
             None => None,
         };
 
+        // The gateway is a third origin with a third credential. A manager
+        // session is never sent to it, so it is validated on its own.
+        let gateway_base_url = match self.gateway_base_url {
+            Some(raw) => {
+                let mut url = Url::parse(&raw)?;
+                url.set_query(None);
+                url.set_fragment(None);
+                if url.scheme() != "https" && !self.allow_insecure_http && !is_loopback(&url) {
+                    return Err(Rtx5Error::InsecureBaseUrl(url.to_string()));
+                }
+                Some(url)
+            }
+            None => None,
+        };
+
         // Bind TLS to the whole request lifecycle, not just the base-URL string
         // (deployment-kit+sdk-NEW-05). When the base is https, build the default
         // client with `https_only(true)` so reqwest refuses any plaintext request
@@ -848,6 +889,8 @@ impl Rtx5ClientBuilder {
                 base_url,
                 market_data_base_url,
                 broker_feed_token: self.broker_feed_token,
+                gateway_base_url,
+                gateway_bearer_token: self.gateway_bearer_token,
                 broker_id: self.broker_id,
                 manager_login: self.manager_login,
                 manager_password: self.manager_password,

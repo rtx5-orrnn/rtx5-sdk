@@ -7,6 +7,8 @@ mod client;
 mod error;
 #[cfg(feature = "feed")]
 mod feed;
+#[cfg(feature = "gateway-ws")]
+mod gateway_ws;
 mod modules;
 #[cfg(feature = "nats")]
 pub mod nats;
@@ -20,6 +22,8 @@ pub use client::{RetryPolicy, Rtx5Client, Rtx5ClientBuilder, Session};
 pub use error::{Result, Rtx5Error};
 #[cfg(feature = "feed")]
 pub use feed::{FeedClient, FeedClientBuilder, FeedMessage};
+#[cfg(feature = "gateway-ws")]
+pub use gateway_ws::{GatewayChannel, GatewayMessage, GatewayStream, GatewayStreamBuilder};
 pub use modules::{
     AccountControlsApi, AccountsApi, AuthApi, FinanceApi, GroupsApi, MarketDataApi, RawApi,
     ReportsApi, SymbolsApi, TradingApi, UsersApi,

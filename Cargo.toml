@@ -37,6 +37,7 @@ websocket-v1 = [
     "tokio/rt",
 ]
 feed = ["dep:tokio-tungstenite", "dep:futures-util", "tokio/macros", "tokio/rt"]
+gateway-ws = ["dep:tokio-tungstenite", "dep:futures-util", "tokio/macros", "tokio/rt"]
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
