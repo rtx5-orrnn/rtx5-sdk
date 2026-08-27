@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "event_id": "01J6A5Y9N8D8Q7M6V5W4X3Y2Z1",
+  "sequence": 125,
+  "type": "position_opened",
+  "broker_id": "achiever-financials",
+  "account_login": 200039,
+  "symbol": "XAUUSD",
+  "event_time": "2026-08-26T12:15:44.123456789Z",
+  "data": {
+    "snapshot": false,
+    "position_ticket": 1774502955469,
+    "order_ticket": 1774502955468,
+    "side": "buy",
+    "volume": "0.01",
+    "price_open": "4626.91"
+  },
+  "future_envelope_field": {"preserved": true}
+}

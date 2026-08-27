@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/reconcile_required.schema.json",
+  "type": "object",
+  "required": ["schema_version", "type", "subscription_id", "connection_generation", "reason", "scopes"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "type": {"const": "reconcile_required"},
+    "subscription_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "connection_generation": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "reason": {"enum": ["initial_connect", "reconnect", "nats_reconnect", "consumer_lag", "protocol_error", "unknown_event", "server_restart"]},
+    "scopes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/scope"}}
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "accountScope": {
+      "type": "object",
+      "required": ["stream", "account_login"],
+      "properties": {
+        "stream": {"enum": ["positions", "deals", "account"]},
+        "account_login": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "tickScope": {
+      "type": "object",
+      "required": ["stream", "symbols"],
+      "properties": {
+        "stream": {"const": "ticks"},
+        "symbols": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Z0-9][A-Z0-9._-]{0,31}$"}}
+      },
+      "additionalProperties": false
+    },
+    "scope": {"oneOf": [{"$ref": "#/$defs/accountScope"}, {"$ref": "#/$defs/tickScope"}]}
+  }
+}

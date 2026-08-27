@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/deal_created.schema.json",
+  "allOf": [
+    {"$ref": "publisher-event.schema.json"},
+    {"properties": {"type": {"const": "deal_created"}, "account_login": {"type": "integer", "minimum": 1}, "symbol": {"type": "string"}, "data": {"type": "object", "required": ["snapshot", "deal_ticket", "order_ticket", "entry", "action", "side", "volume", "price", "deal_time"], "properties": {"snapshot": {"const": false}, "deal_ticket": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "order_ticket": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "entry": {"type": "string", "minLength": 1}, "action": {"type": "string", "minLength": 1}, "side": {"$ref": "publisher-event.schema.json#/$defs/side"}, "volume": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "price": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "deal_time": {"$ref": "publisher-event.schema.json#/$defs/utcTime"}}}}}
+  ]
+}

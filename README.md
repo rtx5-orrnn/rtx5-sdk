@@ -75,6 +75,9 @@ async fn main() -> rtx5_sdk::Result<()> {
 - [Full implementation plan](docs/RTX5_BROKER_CRM_INTEGRATION_PLAN.md)
 - [Security guide](docs/SECURITY.md)
 - [API coverage](docs/API_COVERAGE.md)
+- [WebSocket real-time status and future AUJ flow](WEBSOCKET_REALTIME_GUIDE.md)
+- [Required RTX5 WebSocket server contract](WEBSOCKET_SERVER_CHANGE_SPEC.md)
+- [WebSocket v1 schemas and fixtures](contracts/websocket/v1/README.md)
 
 ## Runtime Flow
 
@@ -117,6 +120,10 @@ Enable `features = ["nats"]` to subscribe from the CRM/AUJ backend to exactly
 `rtx5.positions.<positive-login>`. NATS authentication is a separate service
 identity from the RTX5 manager session. TLS (`tls://`) is required by default;
 plaintext is available only through an explicit loopback opt-in for local tests.
+
+This alternative carries position signals only. It does not provide deal,
+account, or tick streams and does not implement or unblock the future secure
+four-stream `/manager/ws/v1` contract.
 
 ```powershell
 cargo run --example nats_positions --features nats
@@ -212,7 +219,14 @@ contract was verified for them.
 - Account creation is `POST /AccountCreate`, is never automatically replayed, and carries no server idempotency claim. Finance POST routes carry the same stable key in the JSON body and header and may replay only with the identical key/payload. This is not a universal idempotency guarantee.
 - Typed reads include account details, positions, opened orders, deals, last ticks, candles, and daily reports. Batch account, position, and deal reads are implemented. Unverified response surfaces remain `serde_json::Value`.
 - Account restriction set/get/clear and secure master/investor password change are implemented. Account disable or halt/resume is not advertised because no independent read-back contract was verified.
-- Query-token WebSocket tick/position/deal/account streams remain `blocked-contract`. The optional backend-only Core NATS position signal is separate and deliberately uses REST snapshots for bootstrap/recovery; no gap-free or reconnect-authority guarantee is made.
+- The legacy query-token WebSocket tick/position/deal/account routes remain
+  `blocked-contract`. The proposed secure `/manager/ws/v1` protocol and its
+  [schemas and fixtures](contracts/websocket/v1/README.md) are documentation,
+  not a shipped Rust client or proof of a deployed server. No WebSocket feature,
+  dependency, runtime, or example ships until the server contract passes review
+  and a deployed Achiever canary. The optional backend-only Core NATS position
+  signal is separate and deliberately uses REST snapshots for
+  bootstrap/recovery; it has no gap-free or reconnect-authority guarantee.
 - `DecimalValue` preserves the lexical decimal delivered to the SDK, but cannot recover precision already lost through upstream Go `float64` serialization.
 - This release does not establish AUJ integration, every-tick recovery, live broker compatibility, or production readiness. Those require the consuming application, authoritative contracts, credentials, and live verification outside this repository.
 

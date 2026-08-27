@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "type": "reconcile_required",
+  "subscription_id": "subscription_1234567890",
+  "connection_generation": "generation_123456789012",
+  "reason": "initial_connect",
+  "scopes": [{"stream": "positions", "account_login": 200039}]
+}

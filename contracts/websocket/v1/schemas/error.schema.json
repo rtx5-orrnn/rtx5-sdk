@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/error.schema.json",
+  "type": "object",
+  "required": ["schema_version", "type", "code", "retryable", "reconcile_required"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "type": {"const": "error"},
+    "code": {"enum": ["invalid_frame", "message_too_large", "unsupported_message", "session_expired", "session_revoked", "origin_denied", "scope_denied", "heartbeat_timeout", "consumer_lag", "resume_unavailable", "delivery_gap", "unsupported_schema", "unsupported_protocol", "nats_unavailable", "server_restart", "outgoing_event_too_large"]},
+    "retryable": {"type": "boolean"},
+    "reconcile_required": {"type": "boolean"},
+    "subscription_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"}
+  },
+  "additionalProperties": true
+}

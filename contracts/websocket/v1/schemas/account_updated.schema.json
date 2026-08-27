@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/account_updated.schema.json",
+  "allOf": [
+    {"$ref": "publisher-event.schema.json"},
+    {"properties": {"type": {"const": "account_updated"}, "account_login": {"type": "integer", "minimum": 1}, "symbol": {"type": "null"}, "data": {"type": "object", "required": ["snapshot", "target_account_login", "balance", "equity"], "properties": {"snapshot": {"const": true}, "target_account_login": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "balance": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "equity": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "margin": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "free_margin": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "margin_level": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "credit": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}}}}}
+  ]
+}

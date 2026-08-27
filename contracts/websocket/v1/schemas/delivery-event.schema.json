@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/delivery-event.schema.json",
+  "title": "RTX5 WebSocket v1 reconcile-mode delivered application event",
+  "description": "Server delivery envelope. delivery_sequence is connection-local and is never a replay cursor or authoritative publisher sequence.",
+  "type": "object",
+  "required": ["schema_version", "subscription_id", "connection_generation", "delivery_sequence", "type", "broker_id", "account_login", "symbol", "event_time", "data"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "subscription_id": {"$ref": "#/$defs/subscriptionID"},
+    "connection_generation": {"$ref": "#/$defs/generationID"},
+    "delivery_sequence": {"type": "integer", "minimum": 1},
+    "publisher_event_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$"},
+    "event_id": false,
+    "sequence": false,
+    "type": {"enum": ["position_opened", "position_updated", "position_closed", "position_partial_close", "position_pnl_updated", "deal_created", "account_updated", "tick"]},
+    "broker_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,99}$"},
+    "account_login": {"type": ["integer", "null"], "minimum": 1},
+    "symbol": {"type": ["string", "null"], "pattern": "^[A-Z0-9][A-Z0-9._-]{0,31}$"},
+    "event_time": {"$ref": "#/$defs/utcTime"},
+    "data": {
+      "type": "object",
+      "required": ["snapshot"],
+      "properties": {
+        "snapshot": {"type": "boolean"},
+        "volume": {"$ref": "#/$defs/exactDecimal"},
+        "opened_volume": {"$ref": "#/$defs/exactDecimal"},
+        "closed_volume": {"$ref": "#/$defs/exactDecimal"},
+        "price": {"$ref": "#/$defs/exactDecimal"},
+        "price_open": {"$ref": "#/$defs/exactDecimal"},
+        "price_close": {"$ref": "#/$defs/exactDecimal"},
+        "price_current": {"$ref": "#/$defs/exactDecimal"},
+        "bid": {"$ref": "#/$defs/exactDecimal"},
+        "ask": {"$ref": "#/$defs/exactDecimal"},
+        "profit": {"$ref": "#/$defs/exactDecimal"},
+        "balance": {"$ref": "#/$defs/exactDecimal"},
+        "equity": {"$ref": "#/$defs/exactDecimal"},
+        "margin": {"$ref": "#/$defs/exactDecimal"},
+        "free_margin": {"$ref": "#/$defs/exactDecimal"},
+        "margin_level": {"$ref": "#/$defs/exactDecimal"},
+        "swap": {"$ref": "#/$defs/exactDecimal"},
+        "commission": {"$ref": "#/$defs/exactDecimal"},
+        "fee": {"$ref": "#/$defs/exactDecimal"},
+        "credit": {"$ref": "#/$defs/exactDecimal"}
+      },
+      "additionalProperties": true
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/positionOpened"},
+    {"$ref": "#/$defs/positionUpdated"},
+    {"$ref": "#/$defs/positionClosed"},
+    {"$ref": "#/$defs/positionPartialClose"},
+    {"$ref": "#/$defs/positionPnLUpdated"},
+    {"$ref": "#/$defs/dealCreated"},
+    {"$ref": "#/$defs/accountUpdated"},
+    {"$ref": "#/$defs/tick"}
+  ],
+  "additionalProperties": true,
+  "$defs": {
+    "subscriptionID": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "generationID": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "symbol": {"type": "string", "pattern": "^[A-Z0-9][A-Z0-9._-]{0,31}$"},
+    "positiveID": {"type": "integer", "minimum": 1},
+    "side": {"enum": ["buy", "sell"]},
+    "exactDecimal": {"type": "string", "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?$", "not": {"const": "-0"}},
+    "positiveExactDecimal": {"type": "string", "pattern": "^(0\\.[0-9]*[1-9]|[1-9][0-9]*(\\.[0-9]*[1-9])?)$"},
+    "utcTime": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{0,8}[1-9])?Z$"},
+    "positionIdentity": {
+      "type": "object",
+      "required": ["snapshot", "position_ticket", "order_ticket", "side"],
+      "properties": {
+        "snapshot": {"const": false},
+        "position_ticket": {"$ref": "#/$defs/positiveID"},
+        "order_ticket": {"$ref": "#/$defs/positiveID"},
+        "side": {"$ref": "#/$defs/side"}
+      }
+    },
+    "positionEnvelope": {
+      "properties": {
+        "account_login": {"type": "integer", "minimum": 1},
+        "symbol": {"$ref": "#/$defs/symbol"}
+      }
+    },
+    "positionOpened": {
+      "allOf": [
+        {"$ref": "#/$defs/positionEnvelope"},
+        {"properties": {"type": {"const": "position_opened"}, "data": {"allOf": [{"$ref": "#/$defs/positionIdentity"}, {"required": ["volume", "price_open"], "properties": {"volume": {"$ref": "#/$defs/positiveExactDecimal"}, "price_open": {"$ref": "#/$defs/positiveExactDecimal"}}}]}}}
+      ]
+    },
+    "positionUpdated": {
+      "allOf": [
+        {"$ref": "#/$defs/positionEnvelope"},
+        {"properties": {"type": {"const": "position_updated"}, "data": {"allOf": [{"$ref": "#/$defs/positionIdentity"}, {"anyOf": [{"required": ["volume"]}, {"required": ["opened_volume"]}, {"required": ["closed_volume"]}, {"required": ["price_open"]}, {"required": ["price_close"]}, {"required": ["price_current"]}, {"required": ["profit"]}, {"required": ["swap"]}, {"required": ["commission"]}, {"required": ["status"]}, {"required": ["action"]}] }]}}}
+      ]
+    },
+    "positionClosed": {
+      "allOf": [
+        {"$ref": "#/$defs/positionEnvelope"},
+        {"properties": {"type": {"const": "position_closed"}, "data": {"allOf": [{"$ref": "#/$defs/positionIdentity"}, {"anyOf": [{"required": ["price_close"]}, {"required": ["closed_volume"]}, {"required": ["profit"]}, {"required": ["status"]}, {"required": ["action"]}] }]}}}
+      ]
+    },
+    "positionPartialClose": {
+      "allOf": [
+        {"$ref": "#/$defs/positionEnvelope"},
+        {"properties": {"type": {"const": "position_partial_close"}, "data": {"allOf": [{"$ref": "#/$defs/positionIdentity"}, {"required": ["closed_volume"], "properties": {"closed_volume": {"$ref": "#/$defs/positiveExactDecimal"}}}]}}}
+      ]
+    },
+    "positionPnLUpdated": {
+      "allOf": [
+        {"$ref": "#/$defs/positionEnvelope"},
+        {"properties": {"type": {"const": "position_pnl_updated"}, "data": {"type": "object", "required": ["snapshot", "position_ticket", "price_current", "profit"], "properties": {"snapshot": {"const": false}, "position_ticket": {"$ref": "#/$defs/positiveID"}, "price_current": {"$ref": "#/$defs/positiveExactDecimal"}, "profit": {"$ref": "#/$defs/exactDecimal"}, "swap": {"$ref": "#/$defs/exactDecimal"}}}}}
+      ]
+    },
+    "dealCreated": {
+      "properties": {
+        "type": {"const": "deal_created"},
+        "account_login": {"type": "integer", "minimum": 1},
+        "symbol": {"$ref": "#/$defs/symbol"},
+        "data": {"type": "object", "required": ["snapshot", "deal_ticket", "order_ticket", "entry", "action", "side", "volume", "price", "deal_time"], "properties": {"snapshot": {"const": false}, "deal_ticket": {"$ref": "#/$defs/positiveID"}, "order_ticket": {"$ref": "#/$defs/positiveID"}, "entry": {"type": "string", "minLength": 1}, "action": {"type": "string", "minLength": 1}, "side": {"$ref": "#/$defs/side"}, "volume": {"$ref": "#/$defs/positiveExactDecimal"}, "price": {"$ref": "#/$defs/positiveExactDecimal"}, "deal_time": {"$ref": "#/$defs/utcTime"}}}
+      }
+    },
+    "accountUpdated": {
+      "properties": {
+        "type": {"const": "account_updated"},
+        "account_login": {"type": "integer", "minimum": 1},
+        "symbol": {"type": "null"},
+        "data": {"type": "object", "required": ["snapshot", "target_account_login", "balance", "equity"], "properties": {"snapshot": {"const": true}, "target_account_login": {"$ref": "#/$defs/positiveID"}, "balance": {"$ref": "#/$defs/exactDecimal"}, "equity": {"$ref": "#/$defs/exactDecimal"}}}
+      }
+    },
+    "tick": {
+      "properties": {
+        "type": {"const": "tick"},
+        "account_login": {"type": "null"},
+        "symbol": {"$ref": "#/$defs/symbol"},
+        "data": {"type": "object", "required": ["snapshot", "bid", "ask", "source", "provider_time"], "properties": {"snapshot": {"const": false}, "bid": {"$ref": "#/$defs/positiveExactDecimal"}, "ask": {"$ref": "#/$defs/positiveExactDecimal"}, "source": {"type": "string", "minLength": 1}, "provider_time": {"$ref": "#/$defs/utcTime"}}}
+      }
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/subscribe.schema.json",
+  "title": "RTX5 WebSocket v1 reconcile subscription request",
+  "type": "object",
+  "required": ["type", "stream", "delivery_mode"],
+  "properties": {
+    "type": {"const": "subscribe"},
+    "request_id": {"$ref": "#/$defs/opaqueID"},
+    "stream": {"enum": ["positions", "deals", "account", "ticks"]},
+    "account_login": {"type": "integer", "minimum": 1},
+    "symbols": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/symbol"}
+    },
+    "delivery_mode": {"const": "reconcile"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "stream": {"enum": ["positions", "deals", "account"]},
+        "symbols": false
+      },
+      "required": ["account_login"]
+    },
+    {
+      "properties": {
+        "stream": {"const": "ticks"},
+        "account_login": false
+      },
+      "required": ["symbols"]
+    }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "opaqueID": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "symbol": {"type": "string", "pattern": "^[A-Z0-9][A-Z0-9._-]{0,31}$"}
+  }
+}

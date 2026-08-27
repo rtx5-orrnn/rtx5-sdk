@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/unsubscribed.schema.json",
+  "title": "RTX5 WebSocket v1 unsubscribe acknowledgement",
+  "type": "object",
+  "required": ["schema_version", "type", "subscription_id", "connection_generation"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "type": {"const": "unsubscribed"},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "subscription_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "connection_generation": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"}
+  },
+  "additionalProperties": true
+}

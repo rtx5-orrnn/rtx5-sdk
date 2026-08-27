@@ -30,11 +30,11 @@ method fails locally with `UnsupportedSecureTransport` or no stream API ships.
 | Tick history | implemented, untyped | `GET /TickHistory` | Manager bearer session |
 | Daily report by login/group | implemented, typed | `GET /DailyRequest`, `/DailyRequestByGroup` | Manager bearer session |
 | Deposit, withdrawal, adjustment, transfer | implemented, secure/idempotent | `POST /api/v1/manager/transactions/*` | Manager bearer session; stable key in body and header |
-| Tick stream | blocked-contract | `GET /OnTick` | Server currently requires deprecated query token |
-| Position stream | blocked-contract | `GET /OnPositionUpdate` | Server currently requires deprecated query token |
+| Tick stream | blocked-contract | Legacy `GET /OnTick`; proposed `/manager/ws/v1` not shipped in SDK | Legacy route requires deprecated query token |
+| Position stream | blocked-contract | Legacy `GET /OnPositionUpdate`; proposed `/manager/ws/v1` not shipped in SDK | Legacy route requires deprecated query token |
 | Account position signal | implemented with optional `nats` feature | Core NATS `rtx5.positions.<positive-login>` | Dedicated backend NATS credentials; TLS by default |
-| Deal stream | blocked-contract | `GET /OnDealUpdate` | Server currently requires deprecated query token |
-| Account stream | blocked-contract | `GET /OnAccountUpdate` | Server currently requires deprecated query token |
+| Deal stream | blocked-contract | Legacy `GET /OnDealUpdate`; proposed `/manager/ws/v1` not shipped in SDK | Legacy route requires deprecated query token |
+| Account stream | blocked-contract | Legacy `GET /OnAccountUpdate`; proposed `/manager/ws/v1` not shipped in SDK | Legacy route requires deprecated query token |
 
 The typed response set is `AccountDetails`, `Position`, `Order`, `Deal`, `Tick`,
 `Candle`, and `DailyReport`. Restriction, mutation, permission, API-error, and
@@ -80,14 +80,26 @@ finance request builders emit a validated JSON number to match their backend
 contract. The SDK preserves the lexical value it receives, but cannot recover
 precision already lost before serialization by an upstream Go `float64`.
 
-The four requested WebSocket streams are not shipped. The current server source
-requires a deprecated `?id=<token>` upgrade credential, while the SDK requires
-secrets to stay out of URLs. The server also lacks an exhaustive versioned event
-schema and authoritative sequence/event identity contract. Consequently this
-crate makes no gap-free, deduplication, replay, or reconnect-authority promise.
+The four requested WebSocket streams are not shipped. The inspected legacy
+`/On*` implementation requires a deprecated `?id=<token>` upgrade credential,
+while the SDK requires secrets to stay out of URLs. A proposed secure
+`/manager/ws/v1` protocol and shared schemas/fixtures now document the required
+replacement, but source artifacts do not prove an approved, deployed, compatible
+Achiever runtime. Consequently this crate makes no gap-free, deduplication,
+replay, or reconnect-authority promise.
 
-The optional `nats` feature is a distinct backend-to-backend position signal,
-not the blocked WebSocket contract. Its high-level API constructs one exact
+See the [WebSocket real-time guide](../WEBSOCKET_REALTIME_GUIDE.md) for the
+blocker and future AUJ flow. The exact option-3 cookie, tenancy, event, ordering,
+replay, backpressure, and test requirements are in the
+[WebSocket server change specification](../WEBSOCKET_SERVER_CHANGE_SPEC.md).
+The [v1 schemas and fixtures](../contracts/websocket/v1/README.md) are contract
+inputs only. No `websocket` Cargo feature, dependency, Rust runtime, or example
+ships until the server implementation passes security review and a deployed
+Achiever canary.
+
+The optional `nats` feature is a distinct backend-to-backend, positions-only
+signal, not the blocked four-stream WebSocket contract. It supplies no deal,
+account, or tick stream. Its high-level API constructs one exact
 account subject and exposes no raw subscribe/client escape hatch. Heterogeneous
 JSON is retained and payload identity mismatches are rejected. Core NATS is
 ephemeral: it has no SDK sequence/resume/replay contract, and a JetStream-enabled

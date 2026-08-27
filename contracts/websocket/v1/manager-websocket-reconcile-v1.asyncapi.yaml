@@ -1,0 +1,151 @@
+asyncapi: 3.0.0
+id: urn:rtx5:manager-websocket:reconcile:v1
+info:
+  title: RTX5 Manager WebSocket reconcile v1 draft
+  version: 1.0.0-draft
+  description: >-
+    Draft cookie-authenticated manager WebSocket contract. It documents source
+    behavior only and is not evidence of deployment, replay, gap-free delivery,
+    sub-second performance, or production readiness.
+defaultContentType: application/json
+servers:
+  production-template:
+    host: manager.example.invalid
+    protocol: wss
+    pathname: /manager/ws/v1
+    description: Replace the host only with the reviewed manager deployment.
+    security:
+      - $ref: '#/components/securitySchemes/managerAccessCookie'
+    x-rtx5-required-websocket-headers:
+      type: object
+      additionalProperties: true
+      required:
+        - Origin
+      properties:
+        Origin:
+          type: string
+          format: uri
+          pattern: '^https://'
+          description: >-
+            Required before cookie lookup and matched by normalized scheme,
+            host, and effective port against the exact server allowlist.
+channels:
+  managerWebSocketV1:
+    address: /
+    description: >-
+      One authorized subscription per connection in the draft reconcile mode.
+      Client frames never contain a NATS subject, wildcard, broker id, token,
+      password, resume_after, or cursor.
+    messages:
+      subscribe:
+        $ref: '#/components/messages/Subscribe'
+      unsubscribe:
+        $ref: '#/components/messages/Unsubscribe'
+      subscriptionAck:
+        $ref: '#/components/messages/SubscriptionAck'
+      reconcileRequired:
+        $ref: '#/components/messages/ReconcileRequired'
+      deliveryEvent:
+        $ref: '#/components/messages/DeliveryEvent'
+      error:
+        $ref: '#/components/messages/Error'
+      unsubscribed:
+        $ref: '#/components/messages/Unsubscribed'
+operations:
+  sendControl:
+    action: send
+    channel:
+      $ref: '#/channels/managerWebSocketV1'
+    summary: Send one initial subscribe or a graceful unsubscribe.
+    messages:
+      - $ref: '#/channels/managerWebSocketV1/messages/subscribe'
+      - $ref: '#/channels/managerWebSocketV1/messages/unsubscribe'
+  receiveControlAndEvents:
+    action: receive
+    channel:
+      $ref: '#/channels/managerWebSocketV1'
+    summary: >-
+      Receive subscription_ack, then reconcile_required, before any delivered
+      application event. reconcile_required is a server control frame, not an
+      application event and not proof that replay exists.
+    messages:
+      - $ref: '#/channels/managerWebSocketV1/messages/subscriptionAck'
+      - $ref: '#/channels/managerWebSocketV1/messages/reconcileRequired'
+      - $ref: '#/channels/managerWebSocketV1/messages/deliveryEvent'
+      - $ref: '#/channels/managerWebSocketV1/messages/error'
+      - $ref: '#/channels/managerWebSocketV1/messages/unsubscribed'
+components:
+  securitySchemes:
+    managerAccessCookie:
+      type: httpApiKey
+      in: cookie
+      name: __Host-rtx5_manager_access
+      description: >-
+        Secure, HttpOnly, SameSite=Strict, Path=/ cookie issued by the explicit
+        cookie login route. Never place it in a URL, payload, log, or SDK output.
+  messages:
+    Subscribe:
+      name: subscribe
+      title: Reconcile subscription request
+      payload:
+        $ref: './schemas/subscribe.schema.json'
+    Unsubscribe:
+      name: unsubscribe
+      title: Graceful unsubscribe request
+      payload:
+        $ref: './schemas/unsubscribe.schema.json'
+    SubscriptionAck:
+      name: subscription_ack
+      title: Reconcile capability acknowledgement
+      payload:
+        $ref: './schemas/subscription_ack.schema.json'
+    ReconcileRequired:
+      name: reconcile_required
+      title: Server reconciliation control frame
+      description: >-
+        The server emits this immediately after subscription_ack on every new
+        connection/generation and on any condition that invalidates trusted
+        application state. The client must install an authoritative REST
+        snapshot before applying journaled deltas.
+      payload:
+        $ref: './schemas/reconcile_required.schema.json'
+    DeliveryEvent:
+      name: delivery_event
+      title: Validated reconcile-mode application event
+      description: >-
+        delivery_sequence is local to this connection generation. It is not the
+        publisher sequence, a watermark, or a resume cursor.
+      payload:
+        $ref: './schemas/delivery-event.schema.json'
+    Error:
+      name: error
+      title: Stable non-secret protocol error
+      payload:
+        $ref: './schemas/error.schema.json'
+    Unsubscribed:
+      name: unsubscribed
+      title: Graceful unsubscribe acknowledgement
+      payload:
+        $ref: './schemas/unsubscribed.schema.json'
+x-rtx5-contract-status: blocked-live
+x-rtx5-delivery-mode: reconcile
+x-rtx5-replay-supported: false
+x-rtx5-sequence-supported: false
+x-rtx5-limits:
+  upgrade_timeout_ms: 10000
+  incoming_message_bytes: 65536
+  outgoing_event_bytes: 1048576
+  ping_interval_ms: 30000
+  read_timeout_ms: 60000
+  write_timeout_ms: 10000
+  graceful_close_timeout_ms: 5000
+  outbound_queue_messages: 256
+x-rtx5-private-close-codes:
+  '4400': invalid_frame_or_schema
+  '4401': session_expired_or_revoked
+  '4403': origin_or_scope_denied
+  '4408': heartbeat_timeout
+  '4409': consumer_lag
+  '4410': resume_unavailable_or_delivery_gap
+  '4412': unsupported_schema_or_protocol
+  '4503': nats_unavailable_or_server_restart

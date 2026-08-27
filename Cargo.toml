@@ -6,6 +6,7 @@ description = "Rust SDK for broker CRM integrations with RTX5 Manager APIs"
 license = "Proprietary"
 repository = "https://github.com/rtx5-orrnn/rtx5-sdk"
 readme = "README.md"
+exclude = ["/.orchestrator/**"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,4 +29,6 @@ insecure-legacy-connect = []
 nats = ["dep:async-nats", "dep:futures-util"]
 
 [dev-dependencies]
+jsonschema = { version = "0.52", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+yaml_serde = "0.10"

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "event_id": "01J6A5Y9N8D8Q7M6V5W4X3Y2Z5",
+  "sequence": 129,
+  "type": "position_pnl_updated",
+  "broker_id": "achiever-financials",
+  "account_login": 200039,
+  "symbol": "XAUUSD",
+  "event_time": "2026-08-26T12:15:48Z",
+  "data": {
+    "snapshot": false,
+    "position_ticket": 1774502955469,
+    "price_current": "4626.66",
+    "profit": "-0.25"
+  }
+}

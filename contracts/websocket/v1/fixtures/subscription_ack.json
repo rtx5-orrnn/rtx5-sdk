@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "type": "subscription_ack",
+  "subscription_id": "subscription_1234567890",
+  "connection_generation": "generation_123456789012",
+  "delivery_mode": "reconcile",
+  "replay_supported": false,
+  "sequence_supported": false,
+  "heartbeat": {"ping_interval_ms": 30000, "read_timeout_ms": 60000},
+  "limits": {"incoming_message_bytes": 65536, "outgoing_event_bytes": 1048576, "outbound_queue_messages": 256}
+}

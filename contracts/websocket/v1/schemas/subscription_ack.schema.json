@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/subscription_ack.schema.json",
+  "type": "object",
+  "required": ["schema_version", "type", "subscription_id", "connection_generation", "delivery_mode", "replay_supported", "sequence_supported", "heartbeat", "limits"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "type": {"const": "subscription_ack"},
+    "subscription_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "connection_generation": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$"},
+    "delivery_mode": {"const": "reconcile"},
+    "replay_supported": {"const": false},
+    "sequence_supported": {"const": false},
+    "heartbeat": {"const": {"ping_interval_ms": 30000, "read_timeout_ms": 60000}},
+    "limits": {"const": {"incoming_message_bytes": 65536, "outgoing_event_bytes": 1048576, "outbound_queue_messages": 256}}
+  },
+  "additionalProperties": true
+}

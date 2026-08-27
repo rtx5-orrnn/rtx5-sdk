@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/position_opened.schema.json",
+  "allOf": [
+    {"$ref": "publisher-event.schema.json"},
+    {"properties": {"type": {"const": "position_opened"}, "account_login": {"type": "integer", "minimum": 1}, "symbol": {"type": "string"}, "data": {"type": "object", "required": ["snapshot", "position_ticket", "order_ticket", "side", "volume", "price_open"], "properties": {"snapshot": {"const": false}, "position_ticket": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "order_ticket": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "side": {"$ref": "publisher-event.schema.json#/$defs/side"}, "volume": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "price_open": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}}}}}
+  ]
+}

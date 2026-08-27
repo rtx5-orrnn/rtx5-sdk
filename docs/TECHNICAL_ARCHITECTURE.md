@@ -111,8 +111,9 @@ trading halt/resume are not implemented because no independent authoritative
 read-back contract was verified; restrictions must not be advertised as an
 equivalent halt/resume lifecycle.
 
-The manager backend registers `/OnTick`, `/OnPositionUpdate`, `/OnDealUpdate`,
-and `/OnAccountUpdate`, but this crate intentionally ships no WebSocket client:
+The legacy manager backend registers `/OnTick`, `/OnPositionUpdate`,
+`/OnDealUpdate`, and `/OnAccountUpdate`, but this crate intentionally ships no
+WebSocket client:
 
 - the upgrade handler currently accepts only the deprecated query token, which
   conflicts with the SDK rule that secrets do not go in URLs;
@@ -120,16 +121,31 @@ and `/OnAccountUpdate`, but this crate intentionally ships no WebSocket client:
 - no stable universal sequence, event identity, replay cursor, or delivery
   guarantee exists.
 
-Until the backend supplies secure header authentication and an authoritative
-event contract, these streams are `blocked-contract`. The SDK does not promise
-gap detection, duplicate protection, gap-free delivery, authoritative reconnect,
-or live stream compatibility.
+The proposed `/manager/ws/v1` specification and shared schemas/fixtures define
+secure non-query cookie authentication and an authoritative event boundary, but
+they do not establish that the server implementation is approved, deployed, or
+compatible. These streams therefore remain `blocked-contract`. The SDK does not
+promise gap detection, duplicate protection, gap-free delivery, authoritative
+reconnect, or live stream compatibility.
+
+The selected future authentication design is option 3: explicit cookie
+login/refresh/logout routes issue backend-held HttpOnly same-origin cookies,
+and the upgrade consumes one validated cookie principal. Authentication alone
+does not unblock streaming; exact tenant scoping, a versioned event envelope,
+per-scope ordering, loss signaling, and replay or explicit reconciliation are
+also required. See the
+[WebSocket real-time guide](../WEBSOCKET_REALTIME_GUIDE.md) and
+[server change specification](../WEBSOCKET_SERVER_CHANGE_SPEC.md). No
+`websocket` feature, dependency, Rust source, or example is added until the
+server passes security review and the deployed Achiever contract is verified.
 
 With the optional `nats` feature, a CRM/AUJ backend can separately consume an
 exact `rtx5.positions.<login>` Core NATS subject using dedicated NATS auth. This
-does not alter the HTTP client trust domain or unblock the query-token WebSocket
-routes. The Core subscriber preserves heterogeneous JSON and is a low-latency
-change signal only. It emits reconciliation markers for bootstrap, reconnect,
+positions-only signal supplies no deal, account, or tick stream, does not alter
+the HTTP client trust domain, and does not unblock either the legacy query-token
+routes or the proposed secure four-stream protocol. The Core subscriber
+preserves heterogeneous JSON and is a low-latency change signal only. It emits
+reconciliation markers for bootstrap, reconnect,
 transport/status loss, and invalid identity/payload; the consumer then reads the
 authoritative account snapshot through `TradingApi::positions(login)`. Core NATS
 has no durable consumer, acknowledgment, sequence, resume, or replay state here.

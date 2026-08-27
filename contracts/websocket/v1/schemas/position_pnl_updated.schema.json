@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/position_pnl_updated.schema.json",
+  "allOf": [
+    {"$ref": "publisher-event.schema.json"},
+    {"properties": {"type": {"const": "position_pnl_updated"}, "account_login": {"type": "integer", "minimum": 1}, "symbol": {"type": "string"}, "data": {"type": "object", "required": ["snapshot", "position_ticket", "price_current", "profit"], "properties": {"snapshot": {"const": false}, "position_ticket": {"$ref": "publisher-event.schema.json#/$defs/positiveID"}, "price_current": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "profit": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}, "swap": {"$ref": "publisher-event.schema.json#/$defs/exactDecimal"}}}}}
+  ]
+}

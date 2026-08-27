@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rtx5.example/contracts/websocket/v1/tick.schema.json",
+  "allOf": [
+    {"$ref": "publisher-event.schema.json"},
+    {"properties": {"type": {"const": "tick"}, "account_login": {"type": "null"}, "symbol": {"type": "string"}, "data": {"type": "object", "required": ["snapshot", "bid", "ask", "source", "provider_time"], "properties": {"snapshot": {"const": false}, "bid": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "ask": {"$ref": "publisher-event.schema.json#/$defs/positiveExactDecimal"}, "source": {"type": "string", "minLength": 1}, "provider_time": {"$ref": "publisher-event.schema.json#/$defs/utcTime"}}}}}
+  ]
+}

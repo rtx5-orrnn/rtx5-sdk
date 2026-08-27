@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "event_id": "01J6A5Y9N8D8Q7M6V5W4X3Y2Z8",
+  "sequence": 132,
+  "type": "tick",
+  "broker_id": "achiever-financials",
+  "account_login": null,
+  "symbol": "XAUUSD",
+  "event_time": "2026-08-26T12:15:51Z",
+  "data": {
+    "snapshot": false,
+    "bid": "4626.5",
+    "ask": "4626.61",
+    "source": "cserver",
+    "provider_time": "2026-08-26T12:15:51Z"
+  }
+}

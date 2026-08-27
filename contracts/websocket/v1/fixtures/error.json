@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "type": "error",
+  "code": "consumer_lag",
+  "retryable": true,
+  "reconcile_required": true,
+  "subscription_id": "subscription_1234567890"
+}
