@@ -68,6 +68,7 @@ async fn main() -> rtx5_sdk::Result<()> {
 | `reports` | Deal history and daily reports |
 | `raw` | Low-level fallback for endpoints not yet wrapped |
 | `nats` (optional feature) | Backend-only, account-scoped Core NATS position signals |
+| `websocket-v1` (optional feature) | Experimental cookie-authenticated, scoped RTX5 WebSocket v1 client |
 
 ## Integration Docs
 
@@ -147,6 +148,52 @@ the exact subscribed login.
 NATS URL and credentials stay in the backend. Browser/mobile clients continue
 to consume the backend's own authenticated WebSocket or SSE contract.
 
+## Live market-data feed (optional `feed`)
+
+Enable `features = ["feed"]` to stream quotes and candles from the bridge's
+`/ws/feed` endpoint -- the same endpoint and wire format the C++ SDK's
+`LiveMarketDataApi` uses.
+
+```powershell
+cargo run --example live_feed --features feed
+```
+
+```rust
+let feed = client
+    .live_market_data()
+    .symbols(["EURUSD", "XAUUSD"])
+    .connect()
+    .await?;
+
+feed.subscribe_candles(["EURUSD"], "1m").await?;
+while let Some(message) = feed.recv().await? {
+    // FeedMessage::Json(..) | FeedMessage::Text(..)
+}
+```
+
+The bridge is a **separate origin with a separate credential**. Configure it
+with `market_data_base_url` and `broker_feed_token`; the manager session is
+never sent to the feed and the feed token is never sent to the manager. The
+token travels only as the `X-Broker-Token` header. Unlike the C++ SDK, this
+client has no query-token mode: URL credentials leak through proxies, access
+logs, telemetry, traces, and errors.
+
+This feed is **not** the `/manager/ws/v1` reconcile protocol and does not
+unblock it:
+
+| | `feed` | `websocket-v1` |
+|---|---|---|
+| service | bridge / market-data | manager backend |
+| credential | `X-Broker-Token` header | `__Host-rtx5_manager_access` cookie |
+| scope | quotes and candles | positions, deals, account, ticks |
+| ordering | none | per-scope delivery sequence |
+| recovery | reconnect and resubscribe | explicit REST reconciliation |
+
+Because the feed carries no delivery sequence, no snapshot/delta marking, and
+no replay, never derive position, P&L, or account state from it. Treat every
+message as the latest observed quote. Authoritative state comes from REST or,
+once deployed, from `websocket-v1`.
+
 ## Transport hardening in 0.2.0
 
 - Classified safe reads retry connect failures, timeouts, and HTTP `429`, `502`, `503`, and `504`. The default `RetryPolicy` allows two retries with a 100 ms exponential base delay and a 30 s ceiling. Set `max_retries` to `0` to disable them. Mutations, authentication, disconnect, and `RawApi` calls are never automatically retried.
@@ -220,11 +267,13 @@ contract was verified for them.
 - Typed reads include account details, positions, opened orders, deals, last ticks, candles, and daily reports. Batch account, position, and deal reads are implemented. Unverified response surfaces remain `serde_json::Value`.
 - Account restriction set/get/clear and secure master/investor password change are implemented. Account disable or halt/resume is not advertised because no independent read-back contract was verified.
 - The legacy query-token WebSocket tick/position/deal/account routes remain
-  `blocked-contract`. The proposed secure `/manager/ws/v1` protocol and its
-  [schemas and fixtures](contracts/websocket/v1/README.md) are documentation,
-  not a shipped Rust client or proof of a deployed server. No WebSocket feature,
-  dependency, runtime, or example ships until the server contract passes review
-  and a deployed Achiever canary. The optional backend-only Core NATS position
+  `blocked-contract`. The feature-gated `websocket-v1` runtime implements the
+  proposed secure `/manager/ws/v1` client contract (cookie-only auth, strict
+  HTTPS/WSS and Origin validation, scoped subscriptions, bounded queues,
+  reconnect plus mandatory reconciliation). It is off by default and remains
+  **experimental / blocked-live** until an Achiever server deployment passes
+  credentialed canary verification. It is not proof that a compatible server
+  exists. The optional backend-only Core NATS position
   signal is separate and deliberately uses REST snapshots for
   bootstrap/recovery; it has no gap-free or reconnect-authority guarantee.
 - `DecimalValue` preserves the lexical decimal delivered to the SDK, but cannot recover precision already lost through upstream Go `float64` serialization.

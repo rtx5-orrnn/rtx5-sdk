@@ -44,6 +44,13 @@ pub struct Rtx5Client {
 pub(crate) struct Inner {
     pub(crate) http: HttpClient,
     pub(crate) base_url: Url,
+    /// Bridge/market-data origin for the live feed. Separate from `base_url`:
+    /// the manager session is never sent to the feed, and the feed token is
+    /// never sent to the manager.
+    #[cfg_attr(not(feature = "feed"), allow(dead_code))]
+    pub(crate) market_data_base_url: Option<Url>,
+    #[cfg_attr(not(feature = "feed"), allow(dead_code))]
+    pub(crate) broker_feed_token: Option<Zeroizing<String>>,
     pub(crate) broker_id: Option<String>,
     pub(crate) manager_login: Option<String>,
     pub(crate) manager_password: Option<Zeroizing<String>>,
@@ -71,6 +78,8 @@ pub(crate) struct StoredSession {
 
 pub struct Rtx5ClientBuilder {
     base_url: Option<String>,
+    market_data_base_url: Option<String>,
+    broker_feed_token: Option<Zeroizing<String>>,
     broker_id: Option<String>,
     manager_login: Option<String>,
     manager_password: Option<Zeroizing<String>>,
@@ -86,6 +95,8 @@ impl Default for Rtx5ClientBuilder {
     fn default() -> Self {
         Self {
             base_url: None,
+            market_data_base_url: None,
+            broker_feed_token: None,
             broker_id: None,
             manager_login: None,
             manager_password: None,
@@ -160,6 +171,8 @@ impl fmt::Debug for Rtx5ClientBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rtx5ClientBuilder")
             .field("base_url", &self.base_url)
+            .field("market_data_base_url", &self.market_data_base_url)
+            .field("broker_feed_token", &"<redacted>")
             .field("broker_id", &self.broker_id)
             .field("manager_login", &self.manager_login)
             .field("manager_password", &"<redacted>")
@@ -700,6 +713,20 @@ impl Rtx5ClientBuilder {
         self
     }
 
+    /// Bridge/market-data origin used by the live feed. Required only for
+    /// [`Rtx5Client::live_market_data`]; it never configures manager calls.
+    pub fn market_data_base_url(mut self, market_data_base_url: impl Into<String>) -> Self {
+        self.market_data_base_url = Some(market_data_base_url.into());
+        self
+    }
+
+    /// Broker feed token for the live feed. It is sent only as the
+    /// `X-Broker-Token` header, never in a URL.
+    pub fn broker_feed_token(mut self, broker_feed_token: impl Into<String>) -> Self {
+        self.broker_feed_token = Some(Zeroizing::new(broker_feed_token.into()));
+        self
+    }
+
     pub fn broker_id(mut self, broker_id: impl Into<String>) -> Self {
         self.broker_id = Some(broker_id.into());
         self
@@ -789,6 +816,21 @@ impl Rtx5ClientBuilder {
             return Err(Rtx5Error::InsecureBaseUrl(base_url.to_string()));
         }
 
+        // The feed origin is a separate host and carries a separate credential,
+        // so it is validated independently against the same TLS rule.
+        let market_data_base_url = match self.market_data_base_url {
+            Some(raw) => {
+                let mut url = Url::parse(&raw)?;
+                url.set_query(None);
+                url.set_fragment(None);
+                if url.scheme() != "https" && !self.allow_insecure_http && !is_loopback(&url) {
+                    return Err(Rtx5Error::InsecureBaseUrl(url.to_string()));
+                }
+                Some(url)
+            }
+            None => None,
+        };
+
         // Bind TLS to the whole request lifecycle, not just the base-URL string
         // (deployment-kit+sdk-NEW-05). When the base is https, build the default
         // client with `https_only(true)` so reqwest refuses any plaintext request
@@ -804,6 +846,8 @@ impl Rtx5ClientBuilder {
             inner: Arc::new(Inner {
                 http,
                 base_url,
+                market_data_base_url,
+                broker_feed_token: self.broker_feed_token,
                 broker_id: self.broker_id,
                 manager_login: self.manager_login,
                 manager_password: self.manager_password,

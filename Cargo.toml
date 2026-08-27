@@ -29,9 +29,22 @@ cookie = { version = "0.18.2", optional = true, default-features = false }
 default = []
 insecure-legacy-connect = []
 nats = ["dep:async-nats", "dep:futures-util"]
-websocket-v1 = ["dep:tokio-tungstenite", "dep:cookie", "dep:futures-util"]
+websocket-v1 = [
+    "dep:tokio-tungstenite",
+    "dep:cookie",
+    "dep:futures-util",
+    "tokio/macros",
+    "tokio/rt",
+]
+feed = ["dep:tokio-tungstenite", "dep:futures-util", "tokio/macros", "tokio/rt"]
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jsonschema = { version = "0.52", default-features = false }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
+    "connect",
+    "handshake",
+    "rustls-tls-webpki-roots",
+] }
 yaml_serde = "0.10"
